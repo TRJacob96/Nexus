@@ -1,4 +1,4 @@
--- Luau | Flizer v2.4 launcher | Roblox client | Delta executor (Android / iOS / PC)
+-- Luau | Flizer v2.5 launcher | Roblox client | Delta executor (Android / iOS / PC)
 -- Embeds the full script so Settings > Auto Execute can save a copy of itself. Run this file.
 local env = (getgenv and getgenv()) or _G
 local SRC = [==[
@@ -25,6 +25,7 @@ end
 -- nil = UNSET (never a guessed value). Gated features stay visibly locked until the value is filled in.
 local CFG = {
 	title = "Flizer",
+	research_ui = false, -- true re-adds the dump / remote-log / scan buttons (research is done for skins)
 	toggle_key = Enum.KeyCode.RightShift,
 	fly_up_key = Enum.KeyCode.E,
 	fly_down_key = Enum.KeyCode.Q,
@@ -80,8 +81,8 @@ local CFG = {
 		origin_radius = 20, -- uncalibrated: only redirect rays starting this close to the camera
 		hit = { val = 100, min = 5, max = 100, step = 5 }, -- % of game raycasts that get redirected
 		-- wall bang: game rays that look like shots (long + aimed where you look, or redirected) only see other players' characters
-		wallbang_min_len = 50, -- uncalibrated
-		wallbang_align = 0.995, -- uncalibrated: cos(angle) between the ray and your camera look vector
+		wallbang_min_len = 20, -- uncalibrated
+		wallbang_align = 0.98, -- uncalibrated: cos(angle) between the ray and your camera look vector
 	},
 	-- Rivals paths taken from the user's scan_rivals.txt (place 17625359962). Roots: RS = ReplicatedStorage, PS = lp.PlayerScripts
 	rivals = {
@@ -110,6 +111,10 @@ local CFG = {
 		actions = { "shoot", "fire", "attack" }, -- key must contain one of these ...
 		time_words = { "cooldown", "delay", "interval" }, -- ... plus one of these (value is divided by the multiplier)
 		rate_words = { "rate", "rpm" }, -- ... or one of these (value is multiplied)
+		-- bare keys (no action word) also count when the table path looks weapon-related
+		bare_keys = { cooldown = "time", delay = "time", interval = "time", firerate = "rate", fire_rate = "rate", rpm = "rate" },
+		path_words = { "weapon", "item", "gun", "fighter", "shoot", "fire" },
+		show_scan = true, -- keep the fire-rate scan button until fire rate is confirmed working
 		skip_paths = { "cosmetic", "animationlibrary", "soundcallbacks", "effectcallbacks", "patchnotes", "playermodule" },
 		max_modules = 600,
 		max_nodes = 40000,
@@ -1711,7 +1716,7 @@ local AIM = {
 	jitter_goal = Vector3.zero,
 	next_roll = 0,
 }
-local silent = { hooked = false, target = nil, point = nil, chars = {}, seen = 0, redirected = 0, wallbanged = 0 }
+local silent = { hooked = false, target = nil, point = nil, chars = {}, seen = 0, redirected = 0, wallbanged = 0, wb_hits = 0 }
 
 local fov_circle = new("Frame", {
 	AnchorPoint = Vector2.new(0.5, 0.5),
@@ -1930,6 +1935,7 @@ local function silent_install()
 						if cam then
 							local args = table.pack(...)
 							local changed = false
+							local wb_applied = false
 							local tgt, pt = silent.target, silent.point
 							local redirect = ON.silentaim
 								and tgt ~= nil
@@ -1966,7 +1972,7 @@ local function silent_install()
 										args[3] = rp
 										args.n = math.max(args.n, 3)
 										silent.wallbanged = silent.wallbanged + 1
-										changed = true
+										wb_applied, changed = true, true
 									end
 								end
 							else
@@ -1996,6 +2002,20 @@ local function silent_install()
 							if changed then
 								if setnamecallmethod then
 									setnamecallmethod(m)
+								end
+								if wb_applied then
+									-- did the filtered ray reach a player through the wall on OUR side?
+									local res = old(self, table.unpack(args, 1, args.n))
+									if typeof(res) == "RaycastResult" then
+										local inst = res.Instance
+										for _, ch in ipairs(silent.chars) do
+											if inst:IsDescendantOf(ch) then
+												silent.wb_hits = silent.wb_hits + 1
+												break
+											end
+										end
+									end
+									return res
 								end
 								return old(self, table.unpack(args, 1, args.n))
 							end
@@ -2321,7 +2341,7 @@ end
 -- The server may enforce its own cooldown; no Rivals weapon module path is known, so matching is by key name only.
 local fr = { items = {}, index = setmetatable({}, { __mode = "k" }), last = 0 }
 
-function fr.classify(key)
+function fr.classify(key, path)
 	if type(key) ~= "string" then
 		return nil
 	end
@@ -2333,17 +2353,25 @@ function fr.classify(key)
 			break
 		end
 	end
-	if not act then
-		return nil
-	end
-	for _, w in ipairs(CFG.firerate.time_words) do
-		if l:find(w, 1, true) then
-			return "time"
+	if act then
+		for _, w in ipairs(CFG.firerate.time_words) do
+			if l:find(w, 1, true) then
+				return "time"
+			end
+		end
+		for _, w in ipairs(CFG.firerate.rate_words) do
+			if l:find(w, 1, true) then
+				return "rate"
+			end
 		end
 	end
-	for _, w in ipairs(CFG.firerate.rate_words) do
-		if l:find(w, 1, true) then
-			return "rate"
+	local bare = CFG.firerate.bare_keys[l]
+	if bare then
+		local lp_ = string.lower(path or "")
+		for _, w in ipairs(CFG.firerate.path_words) do
+			if lp_:find(w, 1, true) then
+				return bare
+			end
 		end
 	end
 	return nil
@@ -2360,7 +2388,7 @@ function fr.walk(t, path, depth, seen, out, budget)
 		end
 		local tv = type(v)
 		if tv == "number" and v > 0 then
-			local kind = fr.classify(k)
+			local kind = fr.classify(k, path)
 			if kind then
 				out[#out + 1] = { t = t, k = k, v = v, kind = kind, path = path .. "." .. tostring(k) }
 			end
@@ -2387,6 +2415,7 @@ function fr.scan()
 		end
 	end
 	local out, budget = {}, { n = 0 }
+	local stats = { listed = #list, required = 0, api = getloadedmodules ~= nil }
 	for i, m in ipairs(list) do
 		if i > CFG.firerate.max_modules or budget.n > CFG.firerate.max_nodes then
 			break
@@ -2402,11 +2431,13 @@ function fr.scan()
 		if not skip then
 			local rok, res = pcall(require, m)
 			if rok and type(res) == "table" then
+				stats.required = stats.required + 1
 				pcall(fr.walk, res, m.Name, 0, { [res] = true }, out, budget)
 			end
 		end
 	end
-	return out
+	stats.nodes = budget.n
+	return out, stats
 end
 
 function fr.value(item)
@@ -2464,8 +2495,13 @@ function fr.restore()
 end
 
 function fr.report()
-	local found = fr.scan()
-	local lines = { "# fire-rate field scan (heuristic key match)", "# game: " .. tostring(game.PlaceId), "" }
+	local found, stats = fr.scan()
+	local lines = {
+		"# fire-rate field scan (heuristic key match)",
+		"# game: " .. tostring(game.PlaceId),
+		"# getloadedmodules: " .. tostring(stats.api) .. " | modules listed: " .. stats.listed .. " | tables read: " .. stats.required .. " | nodes: " .. stats.nodes,
+		"",
+	}
 	for _, f in ipairs(found) do
 		lines[#lines + 1] = f.path .. " = " .. tostring(f.v) .. "  (" .. f.kind .. ")"
 	end
@@ -2533,7 +2569,7 @@ track(RunService.Heartbeat:Connect(function()
 		fov_circle.Visible = (ON.aimbot or ON.silentaim) == true
 		if cur_game == "rivals" then
 			if lbl_silent then
-				lbl_silent.Text = "Silent: seen " .. silent.seen .. " | redirected " .. silent.redirected .. " | wallbang " .. silent.wallbanged
+				lbl_silent.Text = "Silent: seen " .. silent.seen .. " | redirected " .. silent.redirected .. " | wallbang " .. silent.wallbanged .. " | client hit " .. silent.wb_hits
 			end
 			local st = AIM.stats
 			if lbl_aimdbg and st.players then
@@ -2983,7 +3019,9 @@ end, function()
 		fr.reapply()
 	end
 end)
-add_button(grp_rivals, "Scan fire-rate fields", T.panel2, fr.report, false)
+if CFG.firerate.show_scan then
+	add_button(grp_rivals, "Scan fire-rate fields", T.panel2, fr.report, false)
+end
 add_toggle(grp_rivals, "unlockskins", "Unlock All Skins (UI only)", {
 	game = "rivals",
 	on_change = function(v)
@@ -2997,29 +3035,31 @@ add_toggle(grp_rivals, "unlockskins", "Unlock All Skins (UI only)", {
 	end,
 })
 add_toggle(grp_rivals, "esp", "ESP", { game = "rivals" })
-add_section(grp_rivals, "Research (read-only)")
-add_button(grp_rivals, "Deep dump skin modules", T.panel2, R.run_dump, false)
-if silent_supported then
-	add_toggle(grp_rivals, "remotelog", "Log Data Remotes (equip a skin)", {
-		setting = true,
-		on_change = function(v)
-			if v and not R.spy_install() then
-				notify("Remote log: hook failed or Remotes.Data not found")
-				mod_set("remotelog", false)
-			elseif v then
-				notify("Logging -> Flizer/remote_log_rivals.txt")
-			end
-		end,
-	})
+if CFG.research_ui then
+	add_section(grp_rivals, "Research (read-only)")
+	add_button(grp_rivals, "Deep dump skin modules", T.panel2, R.run_dump, false)
+	if silent_supported then
+		add_toggle(grp_rivals, "remotelog", "Log Data Remotes (equip a skin)", {
+			setting = true,
+			on_change = function(v)
+				if v and not R.spy_install() then
+					notify("Remote log: hook failed or Remotes.Data not found")
+					mod_set("remotelog", false)
+				elseif v then
+					notify("Logging -> Flizer/remote_log_rivals.txt")
+				end
+			end,
+		})
+	end
+	add_button(grp_rivals, "Scan skins/inventory", T.panel2, function()
+		R.run_scan(
+			"Rivals skin/inventory scan",
+			{ "skin", "cosmetic", "inventory", "loadout", "wrap", "unlock", "owned", "equip", "weapon" },
+			{ ReplicatedStorage, lp },
+			"Flizer/scan_rivals.txt"
+		)
+	end, false)
 end
-add_button(grp_rivals, "Scan skins/inventory", T.panel2, function()
-	R.run_scan(
-		"Rivals skin/inventory scan",
-		{ "skin", "cosmetic", "inventory", "loadout", "wrap", "unlock", "owned", "equip", "weapon" },
-		{ ReplicatedStorage, lp },
-		"Flizer/scan_rivals.txt"
-	)
-end, false)
 
 add_section(grp_nds, "Natural Disaster Survival")
 add_toggle(grp_nds, "nofall", "No Fall Damage", { game = "nds" })
@@ -3063,14 +3103,16 @@ add_toggle(grp_nds, "noweather", "No Weather UI", {
 		end
 	end,
 })
-add_button(grp_nds, "Scan weather/disaster UI (read-only)", T.panel2, function()
-	R.run_scan(
-		"NDS weather/disaster UI scan",
-		{ "weather", "disaster", "storm", "rain", "status", "timer" },
-		{ lp:FindFirstChildOfClass("PlayerGui"), ReplicatedStorage },
-		"Flizer/scan_nds.txt"
-	)
-end, false)
+if CFG.research_ui then
+	add_button(grp_nds, "Scan weather/disaster UI (read-only)", T.panel2, function()
+		R.run_scan(
+			"NDS weather/disaster UI scan",
+			{ "weather", "disaster", "storm", "rain", "status", "timer" },
+			{ lp:FindFirstChildOfClass("PlayerGui"), ReplicatedStorage },
+			"Flizer/scan_nds.txt"
+		)
+	end, false)
+end
 
 -- ===== INFO page =====
 stage(0.82, "Building info")
