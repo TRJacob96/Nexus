@@ -1,4 +1,4 @@
--- Luau | Flizer v2.3 launcher | Roblox client | Delta executor (Android / iOS / PC)
+-- Luau | Flizer v2.4 launcher | Roblox client | Delta executor (Android / iOS / PC)
 -- Embeds the full script so Settings > Auto Execute can save a copy of itself. Run this file.
 local env = (getgenv and getgenv()) or _G
 local SRC = [==[
@@ -79,6 +79,9 @@ local CFG = {
 	silent = {
 		origin_radius = 20, -- uncalibrated: only redirect rays starting this close to the camera
 		hit = { val = 100, min = 5, max = 100, step = 5 }, -- % of game raycasts that get redirected
+		-- wall bang: game rays that look like shots (long + aimed where you look, or redirected) only see other players' characters
+		wallbang_min_len = 50, -- uncalibrated
+		wallbang_align = 0.995, -- uncalibrated: cos(angle) between the ray and your camera look vector
 	},
 	-- Rivals paths taken from the user's scan_rivals.txt (place 17625359962). Roots: RS = ReplicatedStorage, PS = lp.PlayerScripts
 	rivals = {
@@ -100,6 +103,17 @@ local CFG = {
 			{ root = "PS", path = "Modules.WrapGroupObject" },
 			{ root = "PS", path = "Controllers.WrapController" },
 		},
+	},
+	-- fire rate: HEURISTIC field matcher over the game's loaded modules (no weapon module path is known yet)
+	firerate = {
+		mult = { val = 2, min = 1, max = 5, step = 0.25 },
+		actions = { "shoot", "fire", "attack" }, -- key must contain one of these ...
+		time_words = { "cooldown", "delay", "interval" }, -- ... plus one of these (value is divided by the multiplier)
+		rate_words = { "rate", "rpm" }, -- ... or one of these (value is multiplied)
+		skip_paths = { "cosmetic", "animationlibrary", "soundcallbacks", "effectcallbacks", "patchnotes", "playermodule" },
+		max_modules = 600,
+		max_nodes = 40000,
+		rescan_s = 5,
 	},
 	-- UNVERIFIED for Delta: candidate loader paths (writefile fails if the folder does not exist, so only real folders get used)
 	autoexec_paths = { "autoexec/Flizer.lua", "Autoexecute/Flizer.lua" },
@@ -1697,7 +1711,7 @@ local AIM = {
 	jitter_goal = Vector3.zero,
 	next_roll = 0,
 }
-local silent = { hooked = false, target = nil, point = nil, seen = 0, redirected = 0 }
+local silent = { hooked = false, target = nil, point = nil, chars = {}, seen = 0, redirected = 0, wallbanged = 0 }
 
 local fov_circle = new("Frame", {
 	AnchorPoint = Vector2.new(0.5, 0.5),
@@ -1776,7 +1790,7 @@ local function aim_eval(p, cam, center, fov, st)
 		st.fov = st.fov + 1
 		return nil
 	end
-	if ON.wallcheck ~= false and not visible_part(cam, part, ch) then
+	if ON.wallcheck ~= false and not ON.wallbang and not visible_part(cam, part, ch) then
 		st.wall = st.wall + 1
 		return nil
 	end
@@ -1823,7 +1837,7 @@ end
 
 local AIM_BIND = "FlizerAim"
 RunService:BindToRenderStep(AIM_BIND, Enum.RenderPriority.Last.Value, function(dt)
-	if not S.alive or not (ON.aimbot or ON.silentaim) then
+	if not S.alive or not (ON.aimbot or ON.silentaim or ON.wallbang) then
 		AIM.player, silent.target, silent.point = nil, nil, nil
 		return
 	end
@@ -1831,6 +1845,15 @@ RunService:BindToRenderStep(AIM_BIND, Enum.RenderPriority.Last.Value, function(d
 	if not cam or not get_parts() then
 		AIM.player, silent.target, silent.point = nil, nil, nil
 		return
+	end
+	if ON.wallbang then
+		local chars = {}
+		for _, p in ipairs(Players:GetPlayers()) do
+			if p ~= lp and p.Character then
+				chars[#chars + 1] = p.Character
+			end
+		end
+		silent.chars = chars
 	end
 	local part, plr = aim_pick(cam)
 	silent.target = ON.silentaim and part or nil
@@ -1899,16 +1922,22 @@ local function silent_install()
 			game,
 			"__namecall",
 			wrap(function(self, ...)
-				if S.alive and ON.silentaim and self == Workspace and not checkcaller() then
+				if S.alive and (ON.silentaim or ON.wallbang) and self == Workspace and not checkcaller() then
 					local m = getnamecallmethod()
 					if m == "Raycast" or RAY_METHODS[m] then
 						silent.seen = silent.seen + 1
-						local tgt = silent.target
 						local cam = get_cam()
-						local pt = silent.point
-						if tgt and tgt.Parent and pt and cam and math.random(1, 100) <= CFG.silent.hit.val then
+						if cam then
 							local args = table.pack(...)
 							local changed = false
+							local tgt, pt = silent.target, silent.point
+							local redirect = ON.silentaim
+								and tgt ~= nil
+								and tgt.Parent ~= nil
+								and pt ~= nil
+								and math.random(1, 100) <= CFG.silent.hit.val
+							local look = cam.CFrame.LookVector
+							local walls = ON.wallbang and #silent.chars > 0
 							if m == "Raycast" then
 								local o, d = args[1], args[2]
 								if
@@ -1917,8 +1946,28 @@ local function silent_install()
 									and d.Magnitude > 0
 									and (o - cam.CFrame.Position).Magnitude <= CFG.silent.origin_radius
 								then
-									args[2] = (pt - o).Unit * d.Magnitude
-									changed = true
+									local did = false
+									if redirect then
+										args[2] = (pt - o).Unit * d.Magnitude
+										silent.redirected = silent.redirected + 1
+										did, changed = true, true
+									end
+									local dir = args[2]
+									if walls and (did or (dir.Magnitude >= CFG.silent.wallbang_min_len and dir.Unit:Dot(look) > CFG.silent.wallbang_align)) then
+										local rp = RaycastParams.new()
+										local orig = args[3]
+										if typeof(orig) == "RaycastParams" then
+											rp.CollisionGroup = orig.CollisionGroup
+											rp.RespectCanCollide = orig.RespectCanCollide
+											rp.IgnoreWater = orig.IgnoreWater
+										end
+										rp.FilterType = Enum.RaycastFilterType.Include
+										rp.FilterDescendantsInstances = silent.chars
+										args[3] = rp
+										args.n = math.max(args.n, 3)
+										silent.wallbanged = silent.wallbanged + 1
+										changed = true
+									end
 								end
 							else
 								local r = args[1]
@@ -1927,12 +1976,24 @@ local function silent_install()
 									and r.Direction.Magnitude > 0
 									and (r.Origin - cam.CFrame.Position).Magnitude <= CFG.silent.origin_radius
 								then
-									args[1] = Ray.new(r.Origin, (pt - r.Origin).Unit * r.Direction.Magnitude)
-									changed = true
+									local did = false
+									if redirect then
+										args[1] = Ray.new(r.Origin, (pt - r.Origin).Unit * r.Direction.Magnitude)
+										silent.redirected = silent.redirected + 1
+										did, changed = true, true
+									end
+									-- only the whitelist variant can be turned into "characters only"
+									if walls and m == "FindPartOnRayWithWhitelist" then
+										local dir = args[1].Direction
+										if did or (dir.Magnitude >= CFG.silent.wallbang_min_len and dir.Unit:Dot(look) > CFG.silent.wallbang_align) then
+											args[2] = silent.chars
+											silent.wallbanged = silent.wallbanged + 1
+											changed = true
+										end
+									end
 								end
 							end
 							if changed then
-								silent.redirected = silent.redirected + 1
 								if setnamecallmethod then
 									setnamecallmethod(m)
 								end
@@ -1949,8 +2010,9 @@ local function silent_install()
 	return silent.hooked
 end
 
+local R = {}
 -- read-only scan of the game's own data (names, classes, module keys) -> file + console, so locked mods can be built from real paths
-local function run_scan(title, keywords, roots, file)
+function R.run_scan(title, keywords, roots, file)
 	local lines = { "# " .. title, "# game: " .. tostring(game.PlaceId), "" }
 	local total = 0
 	local classes = {
@@ -2025,7 +2087,7 @@ local function run_scan(title, keywords, roots, file)
 end
 
 -- ===== Rivals research tools (read-only): deep module dump + data-remote logger =====
-local function resolve_path(root, path)
+function R.resolve_path(root, path)
 	local cur = root
 	for seg in string.gmatch(path, "[^%.]+") do
 		cur = cur and cur:FindFirstChild(seg)
@@ -2033,7 +2095,7 @@ local function resolve_path(root, path)
 	return cur
 end
 
-local function dump_table(t, depth, lines, ind, seen, budget)
+function R.dump_table(t, depth, lines, ind, seen, budget)
 	local keys = {}
 	for k in pairs(t) do
 		keys[#keys + 1] = k
@@ -2055,7 +2117,7 @@ local function dump_table(t, depth, lines, ind, seen, budget)
 		if tv == "table" and not seen[v] and depth < 3 then
 			seen[v] = true
 			lines[#lines + 1] = ind .. tostring(k) .. ": table"
-			dump_table(v, depth + 1, lines, ind .. "  ", seen, budget)
+			R.dump_table(v, depth + 1, lines, ind .. "  ", seen, budget)
 		elseif tv == "string" or tv == "number" or tv == "boolean" then
 			lines[#lines + 1] = ind .. tostring(k) .. ": " .. tv .. " = " .. string.sub(tostring(v), 1, 80)
 		elseif tv == "function" then
@@ -2073,7 +2135,7 @@ local function dump_table(t, depth, lines, ind, seen, budget)
 	end
 end
 
-local function write_report(file, text)
+function R.write_report(file, text)
 	print(text)
 	local saved = false
 	if writefile then
@@ -2091,18 +2153,18 @@ local function write_report(file, text)
 	return saved
 end
 
-local function run_dump()
+function R.run_dump()
 	local roots = { RS = ReplicatedStorage, PS = lp:FindFirstChild("PlayerScripts") }
 	local lines = { "# Rivals deep dump (paths from scan_rivals.txt)", "# game: " .. tostring(game.PlaceId), "" }
 	for _, t in ipairs(CFG.rivals.dump_targets) do
-		local inst = roots[t.root] and resolve_path(roots[t.root], t.path)
+		local inst = roots[t.root] and R.resolve_path(roots[t.root], t.path)
 		lines[#lines + 1] = "== " .. t.root .. "." .. t.path .. (inst and (" [" .. inst.ClassName .. "]") or " [NOT FOUND]")
 		if inst and inst:IsA("ModuleScript") then
 			local ok, res = pcall(require, inst)
 			if not ok then
 				lines[#lines + 1] = "  require failed: " .. tostring(res)
 			elseif type(res) == "table" then
-				dump_table(res, 0, lines, "  ", { [res] = true }, { n = 0 })
+				R.dump_table(res, 0, lines, "  ", { [res] = true }, { n = 0 })
 			else
 				lines[#lines + 1] = "  returns " .. typeof(res)
 			end
@@ -2110,15 +2172,15 @@ local function run_dump()
 		lines[#lines + 1] = ""
 	end
 	local text = table.concat(lines, "\n")
-	notify("Dump " .. (write_report("Flizer/dump_rivals.txt", text) and "-> Flizer/dump_rivals.txt" or "(console only)"))
+	notify("Dump " .. (R.write_report("Flizer/dump_rivals.txt", text) and "-> Flizer/dump_rivals.txt" or "(console only)"))
 end
 
 -- Unlock All Skins (client-side): replaces the library's Owns* checks so the game's own UI treats every cosmetic as owned.
 -- Effect on equipping is decided by the server; callers that cached the function before this ran are not affected.
 local unlock = { lib = nil, orig = {}, hooked = {} }
-local function unlock_apply(v)
+function R.unlock_apply(v)
 	if v then
-		local inst = resolve_path(ReplicatedStorage, CFG.rivals.cosmetic_lib)
+		local inst = R.resolve_path(ReplicatedStorage, CFG.rivals.cosmetic_lib)
 		if not inst or not inst:IsA("ModuleScript") then
 			return false, "CosmeticLibrary not found"
 		end
@@ -2173,7 +2235,7 @@ local function unlock_apply(v)
 end
 
 local spy = { hooked = false, lines = {} }
-local function ser(v, d)
+function R.ser(v, d)
 	local t = typeof(v)
 	if t == "string" then
 		return string.format("%q", string.sub(v, 1, 60))
@@ -2192,21 +2254,21 @@ local function ser(v, d)
 				parts[#parts + 1] = "..."
 				break
 			end
-			parts[#parts + 1] = "[" .. ser(k, d + 1) .. "]=" .. ser(x, d + 1)
+			parts[#parts + 1] = "[" .. R.ser(k, d + 1) .. "]=" .. R.ser(x, d + 1)
 		end
 		return "{" .. table.concat(parts, ", ") .. "}"
 	end
 	return "<" .. t .. ">"
 end
 
-local function spy_install()
+function R.spy_install()
 	if spy.hooked then
 		return true
 	end
 	if not silent_supported then
 		return false
 	end
-	local data_root = resolve_path(ReplicatedStorage, CFG.rivals.data_remotes)
+	local data_root = R.resolve_path(ReplicatedStorage, CFG.rivals.data_remotes)
 	if not data_root then
 		return false
 	end
@@ -2233,13 +2295,13 @@ local function spy_install()
 							local args = table.pack(...)
 							local parts = {}
 							for i = 1, args.n do
-								parts[i] = ser(args[i], 0)
+								parts[i] = R.ser(args[i], 0)
 							end
 							spy.lines[#spy.lines + 1] = string.format("[%.1f] %s %s(%s)", os.clock(), m, self.Name, table.concat(parts, ", "))
 							if #spy.lines > 300 then
 								table.remove(spy.lines, 1)
 							end
-							pcall(write_report, "Flizer/remote_log_rivals.txt", table.concat(spy.lines, "\n"))
+							pcall(R.write_report, "Flizer/remote_log_rivals.txt", table.concat(spy.lines, "\n"))
 							if setnamecallmethod then
 								setnamecallmethod(m)
 							end
@@ -2252,6 +2314,165 @@ local function spy_install()
 	end)
 	spy.hooked = ok and old ~= nil
 	return spy.hooked
+end
+
+-- ===== fire rate (heuristic, client-side) =====
+-- Walks the game's loaded module tables for numeric fields named like a shot cooldown / fire rate and scales them.
+-- The server may enforce its own cooldown; no Rivals weapon module path is known, so matching is by key name only.
+local fr = { items = {}, index = setmetatable({}, { __mode = "k" }), last = 0 }
+
+function fr.classify(key)
+	if type(key) ~= "string" then
+		return nil
+	end
+	local l = string.lower(key)
+	local act = false
+	for _, w in ipairs(CFG.firerate.actions) do
+		if l:find(w, 1, true) then
+			act = true
+			break
+		end
+	end
+	if not act then
+		return nil
+	end
+	for _, w in ipairs(CFG.firerate.time_words) do
+		if l:find(w, 1, true) then
+			return "time"
+		end
+	end
+	for _, w in ipairs(CFG.firerate.rate_words) do
+		if l:find(w, 1, true) then
+			return "rate"
+		end
+	end
+	return nil
+end
+
+function fr.walk(t, path, depth, seen, out, budget)
+	if depth > 4 then
+		return
+	end
+	for k, v in pairs(t) do
+		budget.n = budget.n + 1
+		if budget.n > CFG.firerate.max_nodes then
+			return
+		end
+		local tv = type(v)
+		if tv == "number" and v > 0 then
+			local kind = fr.classify(k)
+			if kind then
+				out[#out + 1] = { t = t, k = k, v = v, kind = kind, path = path .. "." .. tostring(k) }
+			end
+		elseif tv == "table" and not seen[v] then
+			seen[v] = true
+			fr.walk(v, path .. "." .. tostring(k), depth + 1, seen, out, budget)
+		end
+	end
+end
+
+function fr.scan()
+	local list = {}
+	local ok, mods = false, nil
+	if getloadedmodules then
+		ok, mods = pcall(getloadedmodules)
+	end
+	if ok and type(mods) == "table" then
+		list = mods
+	else
+		for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+			if d:IsA("ModuleScript") then
+				list[#list + 1] = d
+			end
+		end
+	end
+	local out, budget = {}, { n = 0 }
+	for i, m in ipairs(list) do
+		if i > CFG.firerate.max_modules or budget.n > CFG.firerate.max_nodes then
+			break
+		end
+		local full = string.lower(m:GetFullName())
+		local skip = false
+		for _, w in ipairs(CFG.firerate.skip_paths) do
+			if full:find(w, 1, true) then
+				skip = true
+				break
+			end
+		end
+		if not skip then
+			local rok, res = pcall(require, m)
+			if rok and type(res) == "table" then
+				pcall(fr.walk, res, m.Name, 0, { [res] = true }, out, budget)
+			end
+		end
+	end
+	return out
+end
+
+function fr.value(item)
+	local mult = CFG.firerate.mult.val
+	return item.kind == "time" and item.orig / mult or item.orig * mult
+end
+
+function fr.set(item)
+	local v = fr.value(item)
+	if setreadonly then
+		pcall(setreadonly, item.t, false)
+	end
+	return pcall(function()
+		item.t[item.k] = v
+	end)
+end
+
+function fr.apply()
+	for _, f in ipairs(fr.scan()) do
+		local idx = fr.index[f.t]
+		if not idx then
+			idx = {}
+			fr.index[f.t] = idx
+		end
+		if not idx[f.k] then
+			idx[f.k] = true
+			local item = { t = f.t, k = f.k, orig = f.v, kind = f.kind, path = f.path }
+			if fr.set(item) then
+				fr.items[#fr.items + 1] = item
+			else
+				idx[f.k] = nil
+			end
+		end
+	end
+	return #fr.items
+end
+
+function fr.reapply()
+	for _, item in ipairs(fr.items) do
+		fr.set(item)
+	end
+end
+
+function fr.restore()
+	for _, item in ipairs(fr.items) do
+		pcall(function()
+			item.t[item.k] = item.orig
+		end)
+		local idx = fr.index[item.t]
+		if idx then
+			idx[item.k] = nil
+		end
+	end
+	fr.items = {}
+end
+
+function fr.report()
+	local found = fr.scan()
+	local lines = { "# fire-rate field scan (heuristic key match)", "# game: " .. tostring(game.PlaceId), "" }
+	for _, f in ipairs(found) do
+		lines[#lines + 1] = f.path .. " = " .. tostring(f.v) .. "  (" .. f.kind .. ")"
+	end
+	lines[#lines + 1] = ""
+	lines[#lines + 1] = "# matches: " .. #found
+	local saved = R.write_report("Flizer/firerate_scan.txt", table.concat(lines, "\n"))
+	notify(#found .. " fields" .. (saved and " -> Flizer/firerate_scan.txt" or " (console only)"))
 end
 
 -- ===== per-frame physics driver =====
@@ -2312,7 +2533,7 @@ track(RunService.Heartbeat:Connect(function()
 		fov_circle.Visible = (ON.aimbot or ON.silentaim) == true
 		if cur_game == "rivals" then
 			if lbl_silent then
-				lbl_silent.Text = "Silent: raycasts seen " .. silent.seen .. " | redirected " .. silent.redirected
+				lbl_silent.Text = "Silent: seen " .. silent.seen .. " | redirected " .. silent.redirected .. " | wallbang " .. silent.wallbanged
 			end
 			local st = AIM.stats
 			if lbl_aimdbg and st.players then
@@ -2324,6 +2545,10 @@ track(RunService.Heartbeat:Connect(function()
 		end
 		if cur_game == "nds" and lbl_disaster then
 			lbl_disaster.Text = "Current Disaster: " .. (read_disaster() or "not detected")
+		end
+		if ON.firerate and os.clock() - fr.last > CFG.firerate.rescan_s then
+			fr.last = os.clock()
+			fr.apply()
 		end
 		if ON.noweather then
 			local pg = lp:FindFirstChildOfClass("PlayerGui")
@@ -2421,10 +2646,9 @@ end
 
 -- ===== SETTINGS page =====
 stage(0.3, "Building settings")
-local pg_settings = pages.Settings
-add_section(pg_settings, "Menu color")
-build_picker(pg_settings, pg_settings)
-add_toggle(pg_settings, "gradient", "Menu Gradient", {
+add_section(pages.Settings, "Menu color")
+build_picker(pages.Settings, pages.Settings)
+add_toggle(pages.Settings, "gradient", "Menu Gradient", {
 	setting = true,
 	on_change = function(v)
 		UI.gradient = v
@@ -2519,13 +2743,13 @@ local function load_config()
 	notify("Config loaded")
 end
 
-add_button(pg_settings, "Save Config", T.panel2, save_config, false)
-add_button(pg_settings, "Load Config", T.panel2, load_config, false)
-add_stepper(pg_settings, "menu_scale", "Menu Scale", CFG.scale, function(x)
+add_button(pages.Settings, "Save Config", T.panel2, save_config, false)
+add_button(pages.Settings, "Load Config", T.panel2, load_config, false)
+add_stepper(pages.Settings, "menu_scale", "Menu Scale", CFG.scale, function(x)
 	return string.format("%d%%", math.floor(x * 100 + 0.5))
 end, apply_scale)
 
-add_toggle(pg_settings, "autoexec", "Auto Execute", {
+add_toggle(pages.Settings, "autoexec", "Auto Execute", {
 	setting = true,
 	on_change = function(v)
 		if not autoexec_apply(v) and v then
@@ -2535,15 +2759,14 @@ add_toggle(pg_settings, "autoexec", "Auto Execute", {
 })
 
 local unload
-add_button(pg_settings, "Unload Flizer", T.danger, function()
+add_button(pages.Settings, "Unload Flizer", T.danger, function()
 	unload()
 end, false)
 
 -- ===== MOVEMENT page =====
 stage(0.45, "Building movement")
-local pg_move = pages.Movement
-add_section(pg_move, "Movement")
-add_toggle(pg_move, "fly", "Fly", {
+add_section(pages.Movement, "Movement")
+add_toggle(pages.Movement, "fly", "Fly", {
 	on_change = function(v)
 		fly.up, fly.down = false, false
 		if not v then
@@ -2551,21 +2774,21 @@ add_toggle(pg_move, "fly", "Fly", {
 		end
 	end,
 })
-add_stepper(pg_move, "fly_speed", "Fly Speed", CFG.fly)
-add_toggle(pg_move, "taptp", "Tap to TP")
-add_section(pg_move, "Teleport to player")
-local tp_sel = add_player_dropdown(pg_move)
-add_button(pg_move, "Teleport", T.accent, function()
+add_stepper(pages.Movement, "fly_speed", "Fly Speed", CFG.fly)
+add_toggle(pages.Movement, "taptp", "Tap to TP")
+add_section(pages.Movement, "Teleport to player")
+local tp_sel = add_player_dropdown(pages.Movement)
+add_button(pages.Movement, "Teleport", T.accent, function()
 	teleport_to_player(tp_sel.player)
 end, true)
-add_toggle(pg_move, "float", "Float", {
+add_toggle(pages.Movement, "float", "Float", {
 	on_change = function(v)
 		if not v then
 			destroy_ref(float, "bv")
 		end
 	end,
 })
-add_toggle(pg_move, "freeze", "Freeze", {
+add_toggle(pages.Movement, "freeze", "Freeze", {
 	on_change = function(v)
 		if not v then
 			local _, _, root = get_parts()
@@ -2575,8 +2798,8 @@ add_toggle(pg_move, "freeze", "Freeze", {
 		end
 	end,
 })
-add_section(pg_move, "Speed / jump")
-add_toggle(pg_move, "speed", "Speed", {
+add_section(pages.Movement, "Speed / jump")
+add_toggle(pages.Movement, "speed", "Speed", {
 	on_change = function(v)
 		if v then
 			local _, hum = get_parts()
@@ -2589,10 +2812,10 @@ add_toggle(pg_move, "speed", "Speed", {
 		end
 	end,
 })
-add_stepper(pg_move, "walk_speed", "Walk Speed", CFG.walk)
-add_toggle(pg_move, "infjump", "Infinite Jump")
-add_section(pg_move, "Fling")
-add_toggle(pg_move, "walkfling", "Walkfling", {
+add_stepper(pages.Movement, "walk_speed", "Walk Speed", CFG.walk)
+add_toggle(pages.Movement, "infjump", "Infinite Jump")
+add_section(pages.Movement, "Fling")
+add_toggle(pages.Movement, "walkfling", "Walkfling", {
 	on_change = function(v)
 		wf.run = v
 		if v then
@@ -2600,38 +2823,37 @@ add_toggle(pg_move, "walkfling", "Walkfling", {
 		end
 	end,
 })
-local fling_sel = add_player_dropdown(pg_move)
-add_button(pg_move, "Fling selected player", T.accent, function()
+local fling_sel = add_player_dropdown(pages.Movement)
+add_button(pages.Movement, "Fling selected player", T.accent, function()
 	fling_run(fling_sel.player)
 end, true)
 
 -- ===== FUN page =====
 stage(0.58, "Building fun")
-local pg_fun = pages.Fun
-add_section(pg_fun, "Fun (local player only)")
-add_toggle(pg_fun, "rgb", "RGB Player", {
+add_section(pages.Fun, "Fun (local player only)")
+add_toggle(pages.Fun, "rgb", "RGB Player", {
 	on_change = function(v)
 		if not v then
 			rgb_restore()
 		end
 	end,
 })
-add_toggle(pg_fun, "bighead", "BigHead Player", {
+add_toggle(pages.Fun, "bighead", "BigHead Player", {
 	on_change = function(v)
 		if not v then
 			bighead_restore()
 		end
 	end,
 })
-add_toggle(pg_fun, "spin", "Spin", {
+add_toggle(pages.Fun, "spin", "Spin", {
 	on_change = function(v)
 		if not v then
 			destroy_ref(spin, "bav")
 		end
 	end,
 })
-add_stepper(pg_fun, "spin_speed", "Spin Speed", CFG.spin)
-add_toggle(pg_fun, "dance", "Dance", {
+add_stepper(pages.Fun, "spin_speed", "Spin Speed", CFG.spin)
+add_toggle(pages.Fun, "dance", "Dance", {
 	on_change = function(v)
 		if v then
 			if not dance_start() then
@@ -2643,14 +2865,14 @@ add_toggle(pg_fun, "dance", "Dance", {
 		end
 	end,
 })
-add_toggle(pg_fun, "sparkle", "Sparkle Player", {
+add_toggle(pages.Fun, "sparkle", "Sparkle Player", {
 	on_change = function(v)
 		if not v then
 			remove_child("FlizerSparkles")
 		end
 	end,
 })
-add_toggle(pg_fun, "fire", "Fire Player", {
+add_toggle(pages.Fun, "fire", "Fire Player", {
 	on_change = function(v)
 		if not v then
 			remove_child("FlizerFire")
@@ -2659,23 +2881,21 @@ add_toggle(pg_fun, "fire", "Fire Player", {
 })
 
 -- ===== VISUAL page (ESP is the master switch for the rest) =====
-local pg_vis = pages.Visual
-add_section(pg_vis, "Visual")
-add_toggle(pg_vis, "esp", "ESP (master)")
-add_toggle(pg_vis, "tracers", "Tracers")
-add_toggle(pg_vis, "chams", "Chams")
-add_toggle(pg_vis, "box", "Box ESP")
-add_toggle(pg_vis, "nameesp", "Name ESP")
-add_toggle(pg_vis, "rainbow", "Rainbow Color ESP")
+add_section(pages.Visual, "Visual")
+add_toggle(pages.Visual, "esp", "ESP (master)")
+add_toggle(pages.Visual, "tracers", "Tracers")
+add_toggle(pages.Visual, "chams", "Chams")
+add_toggle(pages.Visual, "box", "Box ESP")
+add_toggle(pages.Visual, "nameesp", "Name ESP")
+add_toggle(pages.Visual, "rainbow", "Rainbow Color ESP")
 
 -- ===== GAME page =====
 stage(0.7, "Building game mods")
-local pg_game = pages.Game
-add_section(pg_game, "Game mods")
-local game_msg = add_text(pg_game, "No supported game detected. See Info tab for the supported list.", T.dim)
-local grp_rivals = make_group(pg_game)
+add_section(pages.Game, "Game mods")
+local game_msg = add_text(pages.Game, "No supported game detected. See Info tab for the supported list.", T.dim)
+local grp_rivals = make_group(pages.Game)
 grp_rivals.Visible = false
-local grp_nds = make_group(pg_game)
+local grp_nds = make_group(pages.Game)
 grp_nds.Visible = false
 
 add_section(grp_rivals, "Rivals")
@@ -2699,6 +2919,22 @@ lbl_silent = add_text(grp_rivals, "Silent: raycasts seen 0 | redirected 0", T.di
 add_stepper(grp_rivals, "silent_hit", "Silent Hit Chance", CFG.silent.hit, function(x)
 	return x .. "%"
 end)
+if silent_supported then
+	add_toggle(grp_rivals, "wallbang", "Wall Bang (shots ignore walls)", {
+		game = "rivals",
+		on_change = function(v)
+			if v and not silent_install() then
+				notify("Wall Bang: hook install failed")
+				mod_set("wallbang", false)
+			end
+		end,
+	})
+else
+	add_toggle(grp_rivals, "wallbang", "Wall Bang", {
+		game = "rivals",
+		gated = "Wall Bang: this executor lacks hookmetamethod/getnamecallmethod/checkcaller",
+	})
+end
 add_toggle(grp_rivals, "aimbot", "Aimbot", { game = "rivals" })
 local btn_part = add_button(grp_rivals, "Aim Part: Head", T.panel2, function()
 	AIM.part = (AIM.part == "Head") and "Body" or "Head"
@@ -2727,14 +2963,31 @@ add_toggle(grp_rivals, "wallcheck", "Wall Check", { setting = true, default = tr
 lbl_aimdbg = add_text(grp_rivals, "Aim debug: enable Aimbot or Silent Aim", T.dim)
 lbl_aimdbg.TextSize = 12
 lbl_aimdbg.Size = UDim2.new(1, -6, 0, 34)
-add_toggle(grp_rivals, "skinchanger", "Skin Changer", {
-	game = "rivals",
-	gated = "Skin Changer: needs the EquipCosmetic call log + EquipmentState dump",
-})
-add_toggle(grp_rivals, "unlockskins", "Unlock All Skins (client-side)", {
+add_section(grp_rivals, "Weapon (client-side)")
+add_toggle(grp_rivals, "firerate", "Fire Rate", {
 	game = "rivals",
 	on_change = function(v)
-		local ok, why = unlock_apply(v)
+		if v then
+			fr.last = os.clock()
+			local n = fr.apply()
+			notify(n > 0 and (n .. " fire-rate fields patched") or "No fire-rate fields found - run the scan")
+		else
+			fr.restore()
+		end
+	end,
+})
+add_stepper(grp_rivals, "firerate_mult", "Fire Rate Multiplier", CFG.firerate.mult, function(x)
+	return x .. "x"
+end, function()
+	if ON.firerate then
+		fr.reapply()
+	end
+end)
+add_button(grp_rivals, "Scan fire-rate fields", T.panel2, fr.report, false)
+add_toggle(grp_rivals, "unlockskins", "Unlock All Skins (UI only)", {
+	game = "rivals",
+	on_change = function(v)
+		local ok, why = R.unlock_apply(v)
 		if v and not ok then
 			notify("Unlock: " .. tostring(why))
 			mod_set("unlockskins", false)
@@ -2745,12 +2998,12 @@ add_toggle(grp_rivals, "unlockskins", "Unlock All Skins (client-side)", {
 })
 add_toggle(grp_rivals, "esp", "ESP", { game = "rivals" })
 add_section(grp_rivals, "Research (read-only)")
-add_button(grp_rivals, "Deep dump skin modules", T.panel2, run_dump, false)
+add_button(grp_rivals, "Deep dump skin modules", T.panel2, R.run_dump, false)
 if silent_supported then
 	add_toggle(grp_rivals, "remotelog", "Log Data Remotes (equip a skin)", {
 		setting = true,
 		on_change = function(v)
-			if v and not spy_install() then
+			if v and not R.spy_install() then
 				notify("Remote log: hook failed or Remotes.Data not found")
 				mod_set("remotelog", false)
 			elseif v then
@@ -2760,7 +3013,7 @@ if silent_supported then
 	})
 end
 add_button(grp_rivals, "Scan skins/inventory", T.panel2, function()
-	run_scan(
+	R.run_scan(
 		"Rivals skin/inventory scan",
 		{ "skin", "cosmetic", "inventory", "loadout", "wrap", "unlock", "owned", "equip", "weapon" },
 		{ ReplicatedStorage, lp },
@@ -2811,7 +3064,7 @@ add_toggle(grp_nds, "noweather", "No Weather UI", {
 	end,
 })
 add_button(grp_nds, "Scan weather/disaster UI (read-only)", T.panel2, function()
-	run_scan(
+	R.run_scan(
 		"NDS weather/disaster UI scan",
 		{ "weather", "disaster", "storm", "rain", "status", "timer" },
 		{ lp:FindFirstChildOfClass("PlayerGui"), ReplicatedStorage },
@@ -2821,7 +3074,6 @@ end, false)
 
 -- ===== INFO page =====
 stage(0.82, "Building info")
-local pg_info = pages.Info
 local function get_executor()
 	if identifyexecutor then
 		local ok, n, v = pcall(identifyexecutor)
@@ -2831,25 +3083,25 @@ local function get_executor()
 	end
 	return "Unknown"
 end
-add_section(pg_info, "Info")
-add_text(pg_info, "Current Executor: " .. get_executor())
-add_text(pg_info, "Roblox Username: " .. lp.Name .. " (" .. lp.DisplayName .. ")")
+add_section(pages.Info, "Info")
+add_text(pages.Info, "Current Executor: " .. get_executor())
+add_text(pages.Info, "Roblox Username: " .. lp.Name .. " (" .. lp.DisplayName .. ")")
 local avatar = new("ImageLabel", {
 	Size = UDim2.fromOffset(96, 96),
 	BackgroundColor3 = T.panel,
-	LayoutOrder = next_order(pg_info),
+	LayoutOrder = next_order(pages.Info),
 	Image = "",
-	Parent = pg_info,
+	Parent = pages.Info,
 }, { corner(10) })
-local lbl_enabled = add_text(pg_info, "Mods Enabled: 0")
-local lbl_total = add_text(pg_info, "Mods in Menu: 0")
-local lbl_game = add_text(pg_info, "Detected game: none", T.dim)
+local lbl_enabled = add_text(pages.Info, "Mods Enabled: 0")
+local lbl_total = add_text(pages.Info, "Mods in Menu: 0")
+local lbl_game = add_text(pages.Info, "Detected game: none", T.dim)
 do
 	local names = {}
 	for _, g in ipairs(CFG.games) do
 		names[#names + 1] = g.label
 	end
-	add_text(pg_info, "Supported games: " .. table.concat(names, ", "), T.dim)
+	add_text(pages.Info, "Supported games: " .. table.concat(names, ", "), T.dim)
 end
 
 update_counts = function()
@@ -2871,14 +3123,13 @@ update_counts = function()
 end
 
 -- ===== CREDITS page =====
-local pg_cred = pages.Credits
-add_section(pg_cred, "Credits")
+add_section(pages.Credits, "Credits")
 for _, name in ipairs(CFG.credits) do
 	local card = new("Frame", {
 		Size = UDim2.new(1, -6, 0, 38),
 		BackgroundColor3 = T.panel,
-		LayoutOrder = next_order(pg_cred),
-		Parent = pg_cred,
+		LayoutOrder = next_order(pages.Credits),
+		Parent = pages.Credits,
 	}, { corner(8) })
 	local bar_c = new("Frame", {
 		Size = UDim2.new(0, 3, 0.6, 0),
@@ -3071,7 +3322,7 @@ local function detect_game()
 		if g.fingerprint then
 			local all = true
 			for _, path in ipairs(g.fingerprint) do
-				if not resolve_path(ReplicatedStorage, path) then
+				if not R.resolve_path(ReplicatedStorage, path) then
 					all = false
 					break
 				end
@@ -3192,7 +3443,8 @@ unload = function()
 	destroy_ref(spin, "bav")
 	rgb_restore()
 	bighead_restore()
-	pcall(unlock_apply, false)
+	pcall(R.unlock_apply, false)
+	pcall(fr.restore)
 	remove_child("FlizerSparkles")
 	remove_child("FlizerFire")
 	if ON.dance then
