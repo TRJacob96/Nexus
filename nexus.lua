@@ -1,3 +1,7 @@
+-- Luau | Flizer v2.2 launcher | Roblox client | Delta executor (Android / iOS / PC)
+-- Embeds the full script so Settings > Auto Execute can save a copy of itself. Run this file.
+local env = (getgenv and getgenv()) or _G
+local SRC = [==[
 -- Luau | Roblox client-side script | Delta executor (Android / iOS / PC) | Flizer v2.0
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -59,11 +63,31 @@ local CFG = {
 			Head = { "Head" },
 			Body = { "UpperTorso", "Torso", "HumanoidRootPart" },
 		},
+		predict = { val = 0, min = 0, max = 300, step = 10 }, -- ms of target-velocity lead (uncalibrated)
+		turn = { val = 540, min = 60, max = 1440, step = 60 }, -- deg/s camera turn cap, Humanize only
 		sticky_mult = 1.4, -- keep the current target until it leaves FOV * this
 		wall_peel = 4, -- how many non-solid parts the wall check may see through
 	},
 	-- silent aim: redirects client-side raycasts made by the GAME's scripts (needs hookmetamethod)
-	silent = { origin_radius = 20 }, -- uncalibrated: only redirect rays starting this close to the camera
+	silent = {
+		origin_radius = 20, -- uncalibrated: only redirect rays starting this close to the camera
+		hit = { val = 100, min = 5, max = 100, step = 5 }, -- % of game raycasts that get redirected
+	},
+	-- Rivals paths taken from the user's scan_rivals.txt (place 17625359962). Roots: RS = ReplicatedStorage, PS = lp.PlayerScripts
+	rivals = {
+		data_remotes = "Remotes.Data", -- under ReplicatedStorage
+		dump_targets = {
+			{ root = "RS", path = "Modules.CosmeticLibrary" },
+			{ root = "PS", path = "Modules.UserInterface.Equipment.EquipmentState" },
+			{ root = "PS", path = "Modules.UserInterface.Equipment.Interface.Customize.Cosmetics" },
+			{ root = "PS", path = "Modules.CosmeticSlot" },
+			{ root = "PS", path = "Modules.SkinHologram" },
+			{ root = "PS", path = "Modules.WrapGroupObject" },
+			{ root = "PS", path = "Controllers.WrapController" },
+		},
+	},
+	-- UNVERIFIED for Delta: candidate loader paths (writefile fails if the folder does not exist, so only real folders get used)
+	autoexec_paths = { "autoexec/Flizer.lua", "Autoexecute/Flizer.lua" },
 
 	nds = {
 		fall_cap = 25, -- uncalibrated: clamp downward speed when close to ground
@@ -1649,8 +1673,16 @@ track(Players.PlayerRemoving:Connect(function(p)
 end))
 
 -- ===== aimbot + silent aim target selection (Rivals tab) =====
-local AIM = { part = "Head", player = nil, acquired = 0, stats = {} }
-local silent = { hooked = false, target = nil, seen = 0, redirected = 0 }
+local AIM = {
+	part = "Head",
+	player = nil,
+	acquired = 0,
+	stats = {},
+	jitter = Vector3.zero,
+	jitter_goal = Vector3.zero,
+	next_roll = 0,
+}
+local silent = { hooked = false, target = nil, point = nil, seen = 0, redirected = 0 }
 
 local fov_circle = new("Frame", {
 	AnchorPoint = Vector2.new(0.5, 0.5),
@@ -1758,29 +1790,74 @@ local function aim_pick(cam)
 	return best, best_p
 end
 
+-- Humanize: a small offset inside the hit part, re-rolled every 0.3-0.7 s and eased, so aim drifts instead of laser-locking
+local function aim_base_point(part, dt)
+	local pos = part.Position
+	if ON.humanize then
+		local now = os.clock()
+		if now >= AIM.next_roll then
+			AIM.next_roll = now + 0.3 + math.random() * 0.4
+			AIM.jitter_goal = Vector3.new(math.random() - 0.5, math.random() - 0.5, math.random() - 0.5) * 0.7
+		end
+		AIM.jitter = AIM.jitter:Lerp(AIM.jitter_goal, 1 - math.exp(-dt * 6))
+		local sz = part.Size
+		pos = part.CFrame:PointToWorldSpace(Vector3.new(AIM.jitter.X * sz.X, AIM.jitter.Y * sz.Y, AIM.jitter.Z * sz.Z))
+	end
+	return pos
+end
+
 local AIM_BIND = "FlizerAim"
 RunService:BindToRenderStep(AIM_BIND, Enum.RenderPriority.Last.Value, function(dt)
 	if not S.alive or not (ON.aimbot or ON.silentaim) then
-		AIM.player, silent.target = nil, nil
+		AIM.player, silent.target, silent.point = nil, nil, nil
 		return
 	end
 	local cam = get_cam()
 	if not cam or not get_parts() then
-		AIM.player, silent.target = nil, nil
+		AIM.player, silent.target, silent.point = nil, nil, nil
 		return
 	end
 	local part, plr = aim_pick(cam)
 	silent.target = ON.silentaim and part or nil
+	silent.point = nil
 	if plr ~= AIM.player then
 		AIM.player = plr
 		AIM.acquired = os.clock()
 	end
-	if ON.aimbot and part and os.clock() - AIM.acquired >= CFG.aim.reaction.val / 1000 then
-		local want = CFrame.lookAt(cam.CFrame.Position, part.Position)
-		local sm = CFG.aim.smooth.val
-		local alpha = sm <= 1 and 1 or math.clamp(dt * 60 / sm, 0, 1)
-		cam.CFrame = cam.CFrame:Lerp(want, alpha)
+	if not part then
+		return
 	end
+	local base = aim_base_point(part, dt)
+	if ON.silentaim then
+		silent.point = base
+	end
+	if not ON.aimbot or os.clock() - AIM.acquired < CFG.aim.reaction.val / 1000 then
+		return
+	end
+	if ON.holdaim and not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
+		return
+	end
+	local point = base
+	if CFG.aim.predict.val > 0 then
+		local ch = plr.Character
+		local root = (ch and ch:FindFirstChild("HumanoidRootPart")) or part
+		point = point + root.AssemblyLinearVelocity * (CFG.aim.predict.val / 1000)
+	end
+	local origin = cam.CFrame.Position
+	local want = CFrame.lookAt(origin, point)
+	local sm = CFG.aim.smooth.val
+	local alpha = sm <= 1 and 1 or math.clamp(dt * 60 / sm, 0, 1)
+	if ON.humanize then
+		-- ease out near the target + cap turn rate
+		local dir = (point - origin).Unit
+		local ang = math.acos(math.clamp(cam.CFrame.LookVector:Dot(dir), -1, 1))
+		if ang > 1e-4 then
+			local step = ang * alpha * math.clamp(ang / 0.12, 0.2, 1)
+			step = math.min(step, math.rad(CFG.aim.turn.val) * dt)
+			alpha = math.clamp(step / ang, 0, 1)
+		end
+	end
+	cam.CFrame = cam.CFrame:Lerp(want, alpha)
 end)
 
 -- silent aim: hook __namecall and bend the direction of raycasts the game itself fires
@@ -1813,7 +1890,8 @@ local function silent_install()
 						silent.seen = silent.seen + 1
 						local tgt = silent.target
 						local cam = get_cam()
-						if tgt and tgt.Parent and cam then
+						local pt = silent.point
+						if tgt and tgt.Parent and pt and cam and math.random(1, 100) <= CFG.silent.hit.val then
 							local args = table.pack(...)
 							local changed = false
 							if m == "Raycast" then
@@ -1824,7 +1902,7 @@ local function silent_install()
 									and d.Magnitude > 0
 									and (o - cam.CFrame.Position).Magnitude <= CFG.silent.origin_radius
 								then
-									args[2] = (tgt.Position - o).Unit * d.Magnitude
+									args[2] = (pt - o).Unit * d.Magnitude
 									changed = true
 								end
 							else
@@ -1834,7 +1912,7 @@ local function silent_install()
 									and r.Direction.Magnitude > 0
 									and (r.Origin - cam.CFrame.Position).Magnitude <= CFG.silent.origin_radius
 								then
-									args[1] = Ray.new(r.Origin, (tgt.Position - r.Origin).Unit * r.Direction.Magnitude)
+									args[1] = Ray.new(r.Origin, (pt - r.Origin).Unit * r.Direction.Magnitude)
 									changed = true
 								end
 							end
@@ -1929,6 +2007,167 @@ local function run_scan(title, keywords, roots, file)
 		pcall(setclipboard, text)
 	end
 	notify(total .. " matches" .. (saved and (" -> " .. file) or " (console only)"))
+end
+
+-- ===== Rivals research tools (read-only): deep module dump + data-remote logger =====
+local function resolve_path(root, path)
+	local cur = root
+	for seg in string.gmatch(path, "[^%.]+") do
+		cur = cur and cur:FindFirstChild(seg)
+	end
+	return cur
+end
+
+local function dump_table(t, depth, lines, ind, seen)
+	local keys = {}
+	for k in pairs(t) do
+		keys[#keys + 1] = k
+	end
+	table.sort(keys, function(x, y)
+		return tostring(x) < tostring(y)
+	end)
+	for i, k in ipairs(keys) do
+		if #lines > 1500 then
+			return
+		end
+		if i > 80 then
+			lines[#lines + 1] = ind .. "... (" .. (#keys - 80) .. " more keys)"
+			return
+		end
+		local v = t[k]
+		local tv = typeof(v)
+		if tv == "table" and not seen[v] and depth < 3 then
+			seen[v] = true
+			lines[#lines + 1] = ind .. tostring(k) .. ": table"
+			dump_table(v, depth + 1, lines, ind .. "  ", seen)
+		elseif tv == "string" or tv == "number" or tv == "boolean" then
+			lines[#lines + 1] = ind .. tostring(k) .. ": " .. tv .. " = " .. string.sub(tostring(v), 1, 80)
+		else
+			lines[#lines + 1] = ind .. tostring(k) .. ": " .. tv
+		end
+	end
+end
+
+local function write_report(file, text)
+	print(text)
+	local saved = false
+	if writefile then
+		pcall(function()
+			if makefolder and not (isfolder and isfolder(CFG.config_folder)) then
+				makefolder(CFG.config_folder)
+			end
+			writefile(file, text)
+			saved = true
+		end)
+	end
+	if setclipboard then
+		pcall(setclipboard, text)
+	end
+	return saved
+end
+
+local function run_dump()
+	local roots = { RS = ReplicatedStorage, PS = lp:FindFirstChild("PlayerScripts") }
+	local lines = { "# Rivals deep dump (paths from scan_rivals.txt)", "# game: " .. tostring(game.PlaceId), "" }
+	for _, t in ipairs(CFG.rivals.dump_targets) do
+		local inst = roots[t.root] and resolve_path(roots[t.root], t.path)
+		lines[#lines + 1] = "== " .. t.root .. "." .. t.path .. (inst and (" [" .. inst.ClassName .. "]") or " [NOT FOUND]")
+		if inst and inst:IsA("ModuleScript") then
+			local ok, res = pcall(require, inst)
+			if not ok then
+				lines[#lines + 1] = "  require failed: " .. tostring(res)
+			elseif type(res) == "table" then
+				dump_table(res, 0, lines, "  ", { [res] = true })
+			else
+				lines[#lines + 1] = "  returns " .. typeof(res)
+			end
+		end
+		lines[#lines + 1] = ""
+	end
+	local text = table.concat(lines, "\n")
+	notify("Dump " .. (write_report("Flizer/dump_rivals.txt", text) and "-> Flizer/dump_rivals.txt" or "(console only)"))
+end
+
+local spy = { hooked = false, lines = {} }
+local function ser(v, d)
+	local t = typeof(v)
+	if t == "string" then
+		return string.format("%q", string.sub(v, 1, 60))
+	elseif t == "number" or t == "boolean" or t == "nil" then
+		return tostring(v)
+	elseif t == "Instance" then
+		return "<" .. v.ClassName .. ":" .. v.Name .. ">"
+	elseif t == "table" then
+		if d >= 2 then
+			return "{...}"
+		end
+		local parts, n = {}, 0
+		for k, x in pairs(v) do
+			n = n + 1
+			if n > 12 then
+				parts[#parts + 1] = "..."
+				break
+			end
+			parts[#parts + 1] = "[" .. ser(k, d + 1) .. "]=" .. ser(x, d + 1)
+		end
+		return "{" .. table.concat(parts, ", ") .. "}"
+	end
+	return "<" .. t .. ">"
+end
+
+local function spy_install()
+	if spy.hooked then
+		return true
+	end
+	if not silent_supported then
+		return false
+	end
+	local data_root = resolve_path(ReplicatedStorage, CFG.rivals.data_remotes)
+	if not data_root then
+		return false
+	end
+	local wrap = newcclosure or function(f)
+		return f
+	end
+	local old
+	local ok = pcall(function()
+		old = hookmetamethod(
+			game,
+			"__namecall",
+			wrap(function(self, ...)
+				if S.alive and ON.remotelog and not checkcaller() then
+					local m = getnamecallmethod()
+					if m == "FireServer" or m == "InvokeServer" then
+						local p = self.Parent
+						for _ = 1, 8 do
+							if p == data_root or p == nil then
+								break
+							end
+							p = p.Parent
+						end
+						if p == data_root then
+							local args = table.pack(...)
+							local parts = {}
+							for i = 1, args.n do
+								parts[i] = ser(args[i], 0)
+							end
+							spy.lines[#spy.lines + 1] = string.format("[%.1f] %s %s(%s)", os.clock(), m, self.Name, table.concat(parts, ", "))
+							if #spy.lines > 300 then
+								table.remove(spy.lines, 1)
+							end
+							pcall(write_report, "Flizer/remote_log_rivals.txt", table.concat(spy.lines, "\n"))
+							if setnamecallmethod then
+								setnamecallmethod(m)
+							end
+						end
+					end
+				end
+				return old(self, ...)
+			end)
+		)
+	end)
+	spy.hooked = ok and old ~= nil
+	return spy.hooked
 end
 
 -- ===== per-frame physics driver =====
@@ -2028,6 +2267,73 @@ track(UserInputService.JumpRequest:Connect(function()
 		hum:ChangeState(Enum.HumanoidStateType.Jumping)
 	end
 end))
+
+-- ===== auto execute =====
+local function autoexec_loader()
+	return table.concat({
+		"-- Flizer autoexec loader (written by Flizer)",
+		"if not game:IsLoaded() then game.Loaded:Wait() end",
+		'local ok, src = pcall(readfile, "' .. CFG.config_folder .. '/flizer.lua")',
+		'if ok and type(src) == "string" and #src > 1000 then',
+		"\t(getgenv and getgenv() or _G).FlizerAutoexec = true",
+		"\tlocal fn = loadstring(src)",
+		"\tif fn then fn() end",
+		"end",
+	}, "\n")
+end
+
+local function autoexec_apply(v)
+	if not writefile then
+		notify("Auto Execute: executor has no file API")
+		return false
+	end
+	local script_path = CFG.config_folder .. "/flizer.lua"
+	if v then
+		local src = type(env.FlizerSource) == "string" and env.FlizerSource or nil
+		if not src and isfile and isfile(script_path) then
+			local ok, s2 = pcall(readfile, script_path)
+			src = ok and s2 or nil
+		end
+		if not src or #src < 1000 then
+			notify("Auto Execute: run the Flizer launcher file once")
+			return false
+		end
+		pcall(function()
+			if makefolder and not (isfolder and isfolder(CFG.config_folder)) then
+				makefolder(CFG.config_folder)
+			end
+		end)
+		if not pcall(writefile, script_path, src) then
+			notify("Auto Execute: could not save the script")
+			return false
+		end
+		local loader, wrote = autoexec_loader(), {}
+		for _, path in ipairs(CFG.autoexec_paths) do
+			if pcall(writefile, path, loader) and (not isfile or isfile(path)) then
+				wrote[#wrote + 1] = path
+			end
+		end
+		local queued = queue_on_teleport ~= nil and pcall(queue_on_teleport, loader)
+		if #wrote == 0 and not queued then
+			notify("Auto Execute: no writable autoexec folder found")
+			return false
+		end
+		print("[Flizer] autoexec loader written to: " .. (#wrote > 0 and table.concat(wrote, ", ") or "(none)") .. " | teleport queue: " .. tostring(queued))
+		notify("Auto Execute on (" .. #wrote .. " file, queue " .. (queued and "yes" or "no") .. ")")
+		return true
+	end
+	local loader = autoexec_loader()
+	for _, path in ipairs(CFG.autoexec_paths) do
+		if isfile and isfile(path) and delfile then
+			local ok, cur = pcall(readfile, path)
+			if ok and cur == loader then
+				pcall(delfile, path)
+			end
+		end
+	end
+	notify("Auto Execute off")
+	return true
+end
 
 -- ===== SETTINGS page =====
 stage(0.3, "Building settings")
@@ -2134,6 +2440,15 @@ add_button(pg_settings, "Load Config", T.panel2, load_config, false)
 add_stepper(pg_settings, "menu_scale", "Menu Scale", CFG.scale, function(x)
 	return string.format("%d%%", math.floor(x * 100 + 0.5))
 end, apply_scale)
+
+add_toggle(pg_settings, "autoexec", "Auto Execute", {
+	setting = true,
+	on_change = function(v)
+		if not autoexec_apply(v) and v then
+			mod_set("autoexec", false)
+		end
+	end,
+})
 
 local unload
 add_button(pg_settings, "Unload Flizer", T.danger, function()
@@ -2297,6 +2612,9 @@ else
 	})
 end
 lbl_silent = add_text(grp_rivals, "Silent: raycasts seen 0 | redirected 0", T.dim)
+add_stepper(grp_rivals, "silent_hit", "Silent Hit Chance", CFG.silent.hit, function(x)
+	return x .. "%"
+end)
 add_toggle(grp_rivals, "aimbot", "Aimbot", { game = "rivals" })
 local btn_part = add_button(grp_rivals, "Aim Part: Head", T.panel2, function()
 	AIM.part = (AIM.part == "Head") and "Body" or "Head"
@@ -2312,6 +2630,14 @@ end)
 add_stepper(grp_rivals, "aim_fov", "Aim FOV (px)", CFG.aim.fov, nil, function(v)
 	fov_circle.Size = UDim2.fromOffset(v * 2, v * 2)
 end)
+add_stepper(grp_rivals, "aim_predict", "Aim Prediction (lead)", CFG.aim.predict, function(x)
+	return x .. " ms"
+end)
+add_toggle(grp_rivals, "humanize", "Humanize (less blatant)", { setting = true })
+add_stepper(grp_rivals, "aim_turn", "Max Turn Speed (Humanize)", CFG.aim.turn, function(x)
+	return x .. " d/s"
+end)
+add_toggle(grp_rivals, "holdaim", "Aim only while RMB held (PC)", { setting = true })
 add_toggle(grp_rivals, "teamcheck", "Team Check", { setting = true, default = true })
 add_toggle(grp_rivals, "wallcheck", "Wall Check", { setting = true, default = true })
 lbl_aimdbg = add_text(grp_rivals, "Aim debug: enable Aimbot or Silent Aim", T.dim)
@@ -2319,14 +2645,29 @@ lbl_aimdbg.TextSize = 12
 lbl_aimdbg.Size = UDim2.new(1, -6, 0, 34)
 add_toggle(grp_rivals, "skinchanger", "Skin Changer", {
 	game = "rivals",
-	gated = "Skin Changer: run the scan button, send me Flizer/scan_rivals.txt",
+	gated = "Skin Changer: needs Deep dump + Log Data Remotes output (see buttons below)",
 })
 add_toggle(grp_rivals, "unlockskins", "Unlock All Skins", {
 	game = "rivals",
-	gated = "Unlock All Skins: run the scan button, send me Flizer/scan_rivals.txt",
+	gated = "Unlock All Skins: needs Deep dump + Log Data Remotes output (see buttons below)",
 })
 add_toggle(grp_rivals, "esp", "ESP", { game = "rivals" })
-add_button(grp_rivals, "Scan skins/inventory (read-only)", T.panel2, function()
+add_section(grp_rivals, "Research (read-only)")
+add_button(grp_rivals, "Deep dump skin modules", T.panel2, run_dump, false)
+if silent_supported then
+	add_toggle(grp_rivals, "remotelog", "Log Data Remotes (equip a skin)", {
+		setting = true,
+		on_change = function(v)
+			if v and not spy_install() then
+				notify("Remote log: hook failed or Remotes.Data not found")
+				mod_set("remotelog", false)
+			elseif v then
+				notify("Logging -> Flizer/remote_log_rivals.txt")
+			end
+		end,
+	})
+end
+add_button(grp_rivals, "Scan skins/inventory", T.panel2, function()
 	run_scan(
 		"Rivals skin/inventory scan",
 		{ "skin", "cosmetic", "inventory", "loadout", "wrap", "unlock", "owned", "equip", "weapon" },
@@ -2659,6 +3000,10 @@ task.delay(0.45, function()
 end)
 fab.Visible = true
 show_window(true)
+if env.FlizerAutoexec then
+	env.FlizerAutoexec = nil
+	task.spawn(load_config)
+end
 
 -- ===== unload =====
 unload = function()
@@ -2707,3 +3052,11 @@ end
 
 env.Flizer = { unload = unload }
 notify("Flizer loaded")
+]==]
+env.FlizerSource = SRC
+local fn, err = loadstring(SRC, "=Flizer")
+if not fn then
+	warn("[Flizer] failed to compile:", err)
+	return
+end
+fn()
