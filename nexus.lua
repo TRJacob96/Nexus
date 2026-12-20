@@ -50,14 +50,28 @@ local CFG = {
 	},
 
 	-- Rivals aimbot (generic camera aim, NOT game-specific). Values uncalibrated.
-	aim = { fov_px = 150, smooth = 0.25, part = "Head", team_check = true, wall_check = true },
+	-- smooth: 1 = instant, higher = slower. reaction: ms before locking a newly acquired target.
+	aim = {
+		smooth = { val = 5, min = 1, max = 30, step = 1 },
+		reaction = { val = 100, min = 0, max = 500, step = 25 },
+		fov = { val = 150, min = 30, max = 500, step = 10 },
+		parts = { -- standard Roblox rig part names (R15 / R6), not game-specific
+			Head = { "Head" },
+			Body = { "UpperTorso", "Torso", "HumanoidRootPart" },
+		},
+		sticky_mult = 1.4, -- keep the current target until it leaves FOV * this
+		wall_peel = 4, -- how many non-solid parts the wall check may see through
+	},
+	-- silent aim: redirects client-side raycasts made by the GAME's scripts (needs hookmetamethod)
+	silent = { origin_radius = 20 }, -- uncalibrated: only redirect rays starting this close to the camera
 
 	nds = {
 		fall_cap = 25, -- uncalibrated: clamp downward speed when close to ground
 		ground_dist = 12,
 		scan_limit = 6000, -- max descendants inspected per disaster scan
 		disaster_keyword = "disaster", -- heuristic search keyword, not a known game name
-		weather_ui_names = nil, -- UNSET: table of GUI object names to hide, e.g. { "SomeGuiName" }
+		weather_ui_names = nil, -- optional exact GUI names to hide, e.g. { "SomeGuiName" }
+		weather_keywords = { "weather" }, -- HEURISTIC: also hide PlayerGui objects whose name contains these
 	},
 
 	-- window geometry (landscape)
@@ -1112,7 +1126,7 @@ local function add_toggle(parent, key, text, opts)
 	if not m then
 		m = { views = {}, game = opts.game, setting = opts.setting, on_change = opts.on_change }
 		Mods[key] = m
-		ON[key] = false
+		ON[key] = opts.default == true
 	end
 	local function view(v)
 		tween(pill, 0.15, { BackgroundColor3 = v and T.accent or T.off })
@@ -1634,70 +1648,305 @@ track(Players.PlayerRemoving:Connect(function(p)
 	end
 end))
 
--- ===== aimbot (generic camera aim; Rivals tab) =====
+-- ===== aimbot + silent aim target selection (Rivals tab) =====
+local AIM = { part = "Head", player = nil, acquired = 0, stats = {} }
+local silent = { hooked = false, target = nil, seen = 0, redirected = 0 }
+
 local fov_circle = new("Frame", {
 	AnchorPoint = Vector2.new(0.5, 0.5),
-	Size = UDim2.fromOffset(CFG.aim.fov_px * 2, CFG.aim.fov_px * 2),
+	Size = UDim2.fromOffset(CFG.aim.fov.val * 2, CFG.aim.fov.val * 2),
 	Position = UDim2.fromScale(0.5, 0.5),
 	BackgroundTransparency = 1,
 	Visible = false,
 	Parent = gui,
-}, { corner(CFG.aim.fov_px), stroke(Color3.new(1, 1, 1), 1) })
+}, { new("UICorner", { CornerRadius = UDim.new(1, 0) }), stroke(Color3.new(1, 1, 1), 1) })
 
-local function aim_pick(cam)
-	local center = cam.ViewportSize / 2
-	local best, best_d = nil, CFG.aim.fov_px
-	local char = lp.Character
-	for _, p in ipairs(Players:GetPlayers()) do
-		local skip = p == lp
-		if not skip and CFG.aim.team_check and p.Team ~= nil and p.Team == lp.Team then
-			skip = true
+local function find_aim_part(ch)
+	local names = CFG.aim.parts[AIM.part] or CFG.aim.parts.Head
+	for _, n in ipairs(names) do
+		local part = ch:FindFirstChild(n)
+		if part and part:IsA("BasePart") then
+			return part
 		end
-		local ch = p.Character
-		local hum = ch and ch:FindFirstChildOfClass("Humanoid")
-		local part = ch and ch:FindFirstChild(CFG.aim.part)
-		if not skip and part and hum and hum.Health > 0 then
-			local sp = cam:WorldToViewportPoint(part.Position)
-			if sp.Z > 0 then
-				local d = (Vector2.new(sp.X, sp.Y) - center).Magnitude
-				if d < best_d then
-					local visible = true
-					if CFG.aim.wall_check then
-						local rp = RaycastParams.new()
-						rp.FilterType = Enum.RaycastFilterType.Exclude
-						rp.FilterDescendantsInstances = { char, ch }
-						visible = Workspace:Raycast(cam.CFrame.Position, part.Position - cam.CFrame.Position, rp) == nil
+	end
+	return nil
+end
+
+-- sees through non-solid / near-invisible parts (hitboxes, effects, our own viewmodel under the camera)
+local function visible_part(cam, part, ch)
+	local rp = RaycastParams.new()
+	rp.FilterType = Enum.RaycastFilterType.Exclude
+	local ignore = { lp.Character, ch, cam }
+	local origin = cam.CFrame.Position
+	local dir = part.Position - origin
+	for _ = 1, CFG.aim.wall_peel do
+		rp.FilterDescendantsInstances = ignore
+		local hit = Workspace:Raycast(origin, dir, rp)
+		if not hit then
+			return true
+		end
+		local inst = hit.Instance
+		if inst.CanCollide == false or inst.Transparency >= 0.9 then
+			ignore[#ignore + 1] = inst
+		else
+			return false
+		end
+	end
+	return false
+end
+
+local function aim_eval(p, cam, center, fov, st)
+	if p == lp then
+		return nil
+	end
+	st.players = st.players + 1
+	if ON.teamcheck ~= false and p.Team ~= nil and p.Team == lp.Team then
+		st.team = st.team + 1
+		return nil
+	end
+	local ch = p.Character
+	if not ch then
+		st.nochar = st.nochar + 1
+		return nil
+	end
+	local hum = ch:FindFirstChildOfClass("Humanoid") -- optional: custom rigs may not have one
+	if hum and hum.Health <= 0 then
+		st.dead = st.dead + 1
+		return nil
+	end
+	local part = find_aim_part(ch)
+	if not part then
+		st.nopart = st.nopart + 1
+		return nil
+	end
+	local sp = cam:WorldToViewportPoint(part.Position)
+	if sp.Z <= 0 then
+		st.behind = st.behind + 1
+		return nil
+	end
+	local d = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+	if d > fov then
+		st.fov = st.fov + 1
+		return nil
+	end
+	if ON.wallcheck ~= false and not visible_part(cam, part, ch) then
+		st.wall = st.wall + 1
+		return nil
+	end
+	return part, d
+end
+
+-- returns best part + its player; sticks to the current target until it leaves FOV * sticky_mult
+local function aim_pick(cam)
+	local st = { players = 0, team = 0, nochar = 0, dead = 0, nopart = 0, behind = 0, fov = 0, wall = 0 }
+	AIM.stats = st
+	local center = cam.ViewportSize / 2
+	local fov = CFG.aim.fov.val
+	local best, best_p, best_d = nil, nil, math.huge
+	for _, p in ipairs(Players:GetPlayers()) do
+		local lim = (p == AIM.player) and fov * CFG.aim.sticky_mult or fov
+		local part, d = aim_eval(p, cam, center, lim, st)
+		if part then
+			if p == AIM.player then
+				return part, p
+			end
+			if d < best_d then
+				best, best_p, best_d = part, p, d
+			end
+		end
+	end
+	return best, best_p
+end
+
+local AIM_BIND = "FlizerAim"
+RunService:BindToRenderStep(AIM_BIND, Enum.RenderPriority.Last.Value, function(dt)
+	if not S.alive or not (ON.aimbot or ON.silentaim) then
+		AIM.player, silent.target = nil, nil
+		return
+	end
+	local cam = get_cam()
+	if not cam or not get_parts() then
+		AIM.player, silent.target = nil, nil
+		return
+	end
+	local part, plr = aim_pick(cam)
+	silent.target = ON.silentaim and part or nil
+	if plr ~= AIM.player then
+		AIM.player = plr
+		AIM.acquired = os.clock()
+	end
+	if ON.aimbot and part and os.clock() - AIM.acquired >= CFG.aim.reaction.val / 1000 then
+		local want = CFrame.lookAt(cam.CFrame.Position, part.Position)
+		local sm = CFG.aim.smooth.val
+		local alpha = sm <= 1 and 1 or math.clamp(dt * 60 / sm, 0, 1)
+		cam.CFrame = cam.CFrame:Lerp(want, alpha)
+	end
+end)
+
+-- silent aim: hook __namecall and bend the direction of raycasts the game itself fires
+local silent_supported = hookmetamethod ~= nil and getnamecallmethod ~= nil and checkcaller ~= nil
+local RAY_METHODS = {
+	FindPartOnRay = true,
+	FindPartOnRayWithIgnoreList = true,
+	FindPartOnRayWithWhitelist = true,
+}
+
+local function silent_install()
+	if silent.hooked then
+		return true
+	end
+	if not silent_supported then
+		return false
+	end
+	local wrap = newcclosure or function(f)
+		return f
+	end
+	local old
+	local ok = pcall(function()
+		old = hookmetamethod(
+			game,
+			"__namecall",
+			wrap(function(self, ...)
+				if S.alive and ON.silentaim and self == Workspace and not checkcaller() then
+					local m = getnamecallmethod()
+					if m == "Raycast" or RAY_METHODS[m] then
+						silent.seen = silent.seen + 1
+						local tgt = silent.target
+						local cam = get_cam()
+						if tgt and tgt.Parent and cam then
+							local args = table.pack(...)
+							local changed = false
+							if m == "Raycast" then
+								local o, d = args[1], args[2]
+								if
+									typeof(o) == "Vector3"
+									and typeof(d) == "Vector3"
+									and d.Magnitude > 0
+									and (o - cam.CFrame.Position).Magnitude <= CFG.silent.origin_radius
+								then
+									args[2] = (tgt.Position - o).Unit * d.Magnitude
+									changed = true
+								end
+							else
+								local r = args[1]
+								if
+									typeof(r) == "Ray"
+									and r.Direction.Magnitude > 0
+									and (r.Origin - cam.CFrame.Position).Magnitude <= CFG.silent.origin_radius
+								then
+									args[1] = Ray.new(r.Origin, (tgt.Position - r.Origin).Unit * r.Direction.Magnitude)
+									changed = true
+								end
+							end
+							if changed then
+								silent.redirected = silent.redirected + 1
+								if setnamecallmethod then
+									setnamecallmethod(m)
+								end
+								return old(self, table.unpack(args, 1, args.n))
+							end
+						end
 					end
-					if visible then
-						best, best_d = part, d
+				end
+				return old(self, ...)
+			end)
+		)
+	end)
+	silent.hooked = ok and old ~= nil
+	return silent.hooked
+end
+
+-- read-only scan of the game's own data (names, classes, module keys) -> file + console, so locked mods can be built from real paths
+local function run_scan(title, keywords, roots, file)
+	local lines = { "# " .. title, "# game: " .. tostring(game.PlaceId), "" }
+	local total = 0
+	local classes = {
+		ModuleScript = true,
+		RemoteEvent = true,
+		RemoteFunction = true,
+		BindableEvent = true,
+		StringValue = true,
+		Folder = true,
+		ScreenGui = true,
+		Frame = true,
+		TextLabel = true,
+		ImageLabel = true,
+	}
+	for _, root in ipairs(roots) do
+		if root then
+			local n = 0
+			for _, d in ipairs(root:GetDescendants()) do
+				n = n + 1
+				if n > 20000 then
+					lines[#lines + 1] = "# (scan limit reached under " .. root.Name .. ")"
+					break
+				end
+				if classes[d.ClassName] and not d:IsDescendantOf(gui) then
+					local lname = string.lower(d.Name)
+					for _, kw in ipairs(keywords) do
+						if lname:find(kw, 1, true) then
+							total = total + 1
+							lines[#lines + 1] = d:GetFullName() .. " [" .. d.ClassName .. "]"
+							if d:IsA("ModuleScript") and total <= 60 then
+								local ok, res = pcall(require, d)
+								if ok and type(res) == "table" then
+									local keys, c = {}, 0
+									for k, v in pairs(res) do
+										c = c + 1
+										if c > 40 then
+											break
+										end
+										keys[#keys + 1] = tostring(k) .. ":" .. type(v)
+									end
+									table.sort(keys)
+									lines[#lines + 1] = "    keys: " .. table.concat(keys, ", ")
+								elseif ok then
+									lines[#lines + 1] = "    returns " .. type(res)
+								end
+							end
+							break
+						end
 					end
 				end
 			end
 		end
 	end
-	return best
+	lines[#lines + 1] = ""
+	lines[#lines + 1] = "# matches: " .. total
+	local text = table.concat(lines, "\n")
+	print(text)
+	local saved = false
+	if writefile then
+		pcall(function()
+			if makefolder and not (isfolder and isfolder(CFG.config_folder)) then
+				makefolder(CFG.config_folder)
+			end
+			writefile(file, text)
+			saved = true
+		end)
+	end
+	if setclipboard then
+		pcall(setclipboard, text)
+	end
+	notify(total .. " matches" .. (saved and (" -> " .. file) or " (console only)"))
 end
-
-local AIM_BIND = "FlizerAim"
-RunService:BindToRenderStep(AIM_BIND, Enum.RenderPriority.Camera.Value + 1, function()
-	if not S.alive or not ON.aimbot then
-		return
-	end
-	local cam = get_cam()
-	if not cam or not get_parts() then
-		return
-	end
-	local part = aim_pick(cam)
-	if part then
-		local want = CFrame.lookAt(cam.CFrame.Position, part.Position)
-		cam.CFrame = cam.CFrame:Lerp(want, CFG.aim.smooth)
-	end
-end)
 
 -- ===== per-frame physics driver =====
 local last_slow = 0
-local weather_set = nil
-local lbl_disaster = nil
+local weather_exact = nil
+local lbl_disaster, lbl_silent, lbl_aimdbg = nil, nil, nil
+local function weather_match(name)
+	if weather_exact and weather_exact[name] then
+		return true
+	end
+	local l = string.lower(name)
+	for _, kw in ipairs(CFG.nds.weather_keywords or {}) do
+		if l:find(kw, 1, true) then
+			return true
+		end
+	end
+	return false
+end
 track(RunService.Heartbeat:Connect(function()
 	if not S.alive then
 		return
@@ -1737,15 +1986,27 @@ track(RunService.Heartbeat:Connect(function()
 	end
 	if os.clock() - last_slow > 1 then
 		last_slow = os.clock()
-		fov_circle.Visible = ON.aimbot == true
+		fov_circle.Visible = (ON.aimbot or ON.silentaim) == true
+		if cur_game == "rivals" then
+			if lbl_silent then
+				lbl_silent.Text = "Silent: raycasts seen " .. silent.seen .. " | redirected " .. silent.redirected
+			end
+			local st = AIM.stats
+			if lbl_aimdbg and st.players then
+				lbl_aimdbg.Text = string.format(
+					"Aim debug: players %d | no char %d | dead %d | team %d | no part %d | behind %d | out of FOV %d | wall %d",
+					st.players, st.nochar, st.dead, st.team, st.nopart, st.behind, st.fov, st.wall
+				)
+			end
+		end
 		if cur_game == "nds" and lbl_disaster then
 			lbl_disaster.Text = "Current Disaster: " .. (read_disaster() or "not detected")
 		end
-		if ON.noweather and weather_set then
+		if ON.noweather then
 			local pg = lp:FindFirstChildOfClass("PlayerGui")
 			if pg then
 				for _, d in ipairs(pg:GetDescendants()) do
-					if weather_set[d.Name] and not d:IsDescendantOf(gui) then
+					if weather_match(d.Name) and not d:IsDescendantOf(gui) then
 						if d:IsA("ScreenGui") then
 							d.Enabled = false
 						elseif d:IsA("GuiObject") then
@@ -1782,7 +2043,7 @@ add_toggle(pg_settings, "gradient", "Menu Gradient", {
 })
 
 local function collect_config()
-	local data = { color = { UI.h, UI.s, UI.v }, scale = CFG.scale.val, steppers = {}, toggles = {} }
+	local data = { color = { UI.h, UI.s, UI.v }, scale = CFG.scale.val, aim_part = AIM.part, steppers = {}, toggles = {} }
 	for k, st in pairs(steppers) do
 		data.steppers[k] = st.c.val
 	end
@@ -1815,6 +2076,7 @@ local function save_config()
 	end
 end
 
+local aim_part_refresh = nil
 local function load_config()
 	if not (readfile and isfile) then
 		notify("Executor has no file API")
@@ -1849,6 +2111,12 @@ local function load_config()
 					st.on_change(st.c.val)
 				end
 			end
+		end
+	end
+	if CFG.aim.parts[data.aim_part] then
+		AIM.part = data.aim_part
+		if aim_part_refresh then
+			aim_part_refresh()
 		end
 	end
 	if type(data.toggles) == "table" then
@@ -2012,42 +2280,111 @@ local grp_nds = make_group(pg_game)
 grp_nds.Visible = false
 
 add_section(grp_rivals, "Rivals")
-add_toggle(grp_rivals, "silentaim", "Silent Aim", {
-	game = "rivals",
-	gated = "Silent Aim: Rivals hit/raycast hook point unknown (see recipe)",
-})
-add_toggle(grp_rivals, "aimbot", "Aimbot", {
-	game = "rivals",
-	on_change = function(v)
-		fov_circle.Visible = v
-	end,
-})
+if silent_supported then
+	add_toggle(grp_rivals, "silentaim", "Silent Aim", {
+		game = "rivals",
+		on_change = function(v)
+			if v and not silent_install() then
+				notify("Silent Aim: hook install failed")
+				mod_set("silentaim", false)
+			end
+		end,
+	})
+else
+	add_toggle(grp_rivals, "silentaim", "Silent Aim", {
+		game = "rivals",
+		gated = "Silent Aim: this executor lacks hookmetamethod/getnamecallmethod/checkcaller",
+	})
+end
+lbl_silent = add_text(grp_rivals, "Silent: raycasts seen 0 | redirected 0", T.dim)
+add_toggle(grp_rivals, "aimbot", "Aimbot", { game = "rivals" })
+local btn_part = add_button(grp_rivals, "Aim Part: Head", T.panel2, function()
+	AIM.part = (AIM.part == "Head") and "Body" or "Head"
+	aim_part_refresh()
+end, false)
+aim_part_refresh = function()
+	btn_part.Text = "Aim Part: " .. AIM.part
+end
+add_stepper(grp_rivals, "aim_smooth", "Aim Smoothness (1 = instant)", CFG.aim.smooth)
+add_stepper(grp_rivals, "aim_reaction", "Reaction Time", CFG.aim.reaction, function(x)
+	return x .. " ms"
+end)
+add_stepper(grp_rivals, "aim_fov", "Aim FOV (px)", CFG.aim.fov, nil, function(v)
+	fov_circle.Size = UDim2.fromOffset(v * 2, v * 2)
+end)
+add_toggle(grp_rivals, "teamcheck", "Team Check", { setting = true, default = true })
+add_toggle(grp_rivals, "wallcheck", "Wall Check", { setting = true, default = true })
+lbl_aimdbg = add_text(grp_rivals, "Aim debug: enable Aimbot or Silent Aim", T.dim)
+lbl_aimdbg.TextSize = 12
+lbl_aimdbg.Size = UDim2.new(1, -6, 0, 34)
 add_toggle(grp_rivals, "skinchanger", "Skin Changer", {
 	game = "rivals",
-	gated = "Skin Changer: Rivals inventory module path unknown (see recipe)",
+	gated = "Skin Changer: run the scan button, send me Flizer/scan_rivals.txt",
 })
 add_toggle(grp_rivals, "unlockskins", "Unlock All Skins", {
 	game = "rivals",
-	gated = "Unlock All Skins: Rivals inventory module path unknown (see recipe)",
+	gated = "Unlock All Skins: run the scan button, send me Flizer/scan_rivals.txt",
 })
 add_toggle(grp_rivals, "esp", "ESP", { game = "rivals" })
+add_button(grp_rivals, "Scan skins/inventory (read-only)", T.panel2, function()
+	run_scan(
+		"Rivals skin/inventory scan",
+		{ "skin", "cosmetic", "inventory", "loadout", "wrap", "unlock", "owned", "equip", "weapon" },
+		{ ReplicatedStorage, lp },
+		"Flizer/scan_rivals.txt"
+	)
+end, false)
 
 add_section(grp_nds, "Natural Disaster Survival")
 add_toggle(grp_nds, "nofall", "No Fall Damage", { game = "nds" })
 lbl_disaster = add_text(grp_nds, "Current Disaster: not detected", T.text)
-local weather_names = CFG.nds.weather_ui_names
-if type(weather_names) == "table" and #weather_names > 0 then
-	weather_set = {}
-	for _, n in ipairs(weather_names) do
-		weather_set[n] = true
+if type(CFG.nds.weather_ui_names) == "table" then
+	weather_exact = {}
+	for _, n in ipairs(CFG.nds.weather_ui_names) do
+		weather_exact[n] = true
 	end
-	add_toggle(grp_nds, "noweather", "No Weather UI", { game = "nds" })
-else
-	add_toggle(grp_nds, "noweather", "No Weather UI", {
-		game = "nds",
-		gated = "No Weather UI: set CFG.nds.weather_ui_names (GUI names unknown)",
-	})
 end
+add_toggle(grp_nds, "noweather", "No Weather UI", {
+	game = "nds",
+	on_change = function(v)
+		if v then
+			local pg = lp:FindFirstChildOfClass("PlayerGui")
+			local hit = false
+			if pg then
+				for _, d in ipairs(pg:GetDescendants()) do
+					if weather_match(d.Name) and not d:IsDescendantOf(gui) then
+						hit = true
+						break
+					end
+				end
+			end
+			if not hit then
+				notify("No GUI matched 'weather' - use the scan button")
+			end
+		else
+			local pg = lp:FindFirstChildOfClass("PlayerGui")
+			if pg then
+				for _, d in ipairs(pg:GetDescendants()) do
+					if weather_match(d.Name) and not d:IsDescendantOf(gui) then
+						if d:IsA("ScreenGui") then
+							d.Enabled = true
+						elseif d:IsA("GuiObject") then
+							d.Visible = true
+						end
+					end
+				end
+			end
+		end
+	end,
+})
+add_button(grp_nds, "Scan weather/disaster UI (read-only)", T.panel2, function()
+	run_scan(
+		"NDS weather/disaster UI scan",
+		{ "weather", "disaster", "storm", "rain", "status", "timer" },
+		{ lp:FindFirstChildOfClass("PlayerGui"), ReplicatedStorage },
+		"Flizer/scan_nds.txt"
+	)
+end, false)
 
 -- ===== INFO page =====
 stage(0.82, "Building info")
