@@ -1,9 +1,12 @@
--- Luau | Roblox client-side script | Delta executor (Android / iOS / PC) | Flizer v1.0
+-- Luau | Roblox client-side script | Delta executor (Android / iOS / PC) | Flizer v2.0
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
 local HttpService = game:GetService("HttpService")
+local GuiService = game:GetService("GuiService")
+local MarketplaceService = game:GetService("MarketplaceService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local CoreGui = game:GetService("CoreGui")
 local Workspace = game:GetService("Workspace")
 
@@ -14,27 +17,57 @@ if env.Flizer then
 	pcall(env.Flizer.unload)
 end
 
--- ===== config (all tunables live here; fling/walkfling magnitudes are UNCALIBRATED community-style values) =====
+-- ===== config: every tunable / game-dependent value lives here =====
+-- nil = UNSET (never a guessed value). Gated features stay visibly locked until the value is filled in.
 local CFG = {
 	title = "Flizer",
 	toggle_key = Enum.KeyCode.RightShift,
 	fly_up_key = Enum.KeyCode.E,
 	fly_down_key = Enum.KeyCode.Q,
-	fly = { speed = 60, min = 10, max = 300, step = 10 },
-	walk = { speed = 50, min = 16, max = 300, step = 10 },
-	spin = { speed = 20, min = 5, max = 200, step = 5 },
-	walkfling_mult = 10000,
+	config_folder = "Flizer",
+	config_file = "Flizer/config.json",
+	credits = { "TRXGizmo", "unknownbyz", "Ultexxx", "uhimlimited" },
+
+	fly = { val = 60, min = 10, max = 300, step = 10 },
+	walk = { val = 50, min = 16, max = 300, step = 10 },
+	spin = { val = 20, min = 5, max = 200, step = 5 },
+	scale = { val = 1, min = 0.6, max = 1.4, step = 0.1 },
+
+	walkfling_mult = 10000, -- uncalibrated
 	fling_time = 3,
 	fling_done_speed = 300,
-	fling_lin = Vector3.new(9e7, 9e8, 9e7),
-	fling_ang = Vector3.new(9e8, 9e8, 9e8),
+	fling_lin = Vector3.new(9e7, 9e8, 9e7), -- uncalibrated
+	fling_ang = Vector3.new(9e8, 9e8, 9e8), -- uncalibrated
 	drag_threshold = 6,
+	taptp = { max_time = 0.3, max_move = 14, range = 2000, lift = 3 },
+	bighead_scale = 3,
+	esp_color = Color3.fromRGB(255, 70, 70),
+
+	-- game detection: matched against the place's product name (lowercase, plain find). place_id = nil -> unset.
+	games = {
+		{ key = "rivals", label = "Rivals", match = "rivals", place_id = nil },
+		{ key = "nds", label = "Natural Disaster Survival", match = "natural disaster survival", place_id = nil },
+	},
+
+	-- Rivals aimbot (generic camera aim, NOT game-specific). Values uncalibrated.
+	aim = { fov_px = 150, smooth = 0.25, part = "Head", team_check = true, wall_check = true },
+
+	nds = {
+		fall_cap = 25, -- uncalibrated: clamp downward speed when close to ground
+		ground_dist = 12,
+		scan_limit = 6000, -- max descendants inspected per disaster scan
+		disaster_keyword = "disaster", -- heuristic search keyword, not a known game name
+		weather_ui_names = nil, -- UNSET: table of GUI object names to hide, e.g. { "SomeGuiName" }
+	},
+
+	-- window geometry (landscape)
+	ui = { w_frac = 0.86, h_frac = 0.82, min_w = 430, min_h = 250, max_w = 760, max_h = 430, bar_h = 34, side_w = 116 },
 }
 
 local T = {
 	bg = Color3.fromRGB(16, 16, 22),
 	panel = Color3.fromRGB(28, 28, 38),
-	panel2 = Color3.fromRGB(38, 38, 52),
+	panel2 = Color3.fromRGB(40, 40, 54),
 	accent = Color3.fromRGB(150, 105, 255),
 	text = Color3.fromRGB(235, 235, 245),
 	dim = Color3.fromRGB(150, 150, 170),
@@ -44,34 +77,24 @@ local T = {
 
 -- ===== state =====
 local S = { alive = true, toast_id = 0 }
+local ON = {} -- feature key -> bool
+local Mods = {} -- feature key -> { views, set, gated, game, setting, on_change }
+local steppers = {} -- key -> { c, refresh, on_change }
 local conns = {}
+local UI = { h = 0.717, s = 0.588, v = 1, gradient = false }
+local cur_game = nil
+
 local function track(c)
 	conns[#conns + 1] = c
 	return c
 end
 
-local fly = { on = false, up = false, down = false, bv = nil, bg = nil }
-local speed = { on = false, original = nil }
-local spin = { on = false, bav = nil }
-local jump = { on = false }
-local wf = { on = false }
-local fling = { target = nil, busy = false }
+local function warnf(...)
+	warn("[Flizer]", ...)
+end
 
-local toast
-
-local function notify(msg)
-	if not toast then
-		return
-	end
-	S.toast_id = S.toast_id + 1
-	local id = S.toast_id
-	toast.Text = msg
-	toast.Visible = true
-	task.delay(2, function()
-		if S.toast_id == id and toast then
-			toast.Visible = false
-		end
-	end)
+local function get_cam()
+	return Workspace.CurrentCamera
 end
 
 local function get_parts()
@@ -87,30 +110,70 @@ local function get_parts()
 	return nil
 end
 
--- ===== features =====
-local function fly_clear_movers()
-	if fly.bv then
-		fly.bv:Destroy()
-		fly.bv = nil
+local function is_pointer(i)
+	return i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch
+end
+
+local function to_screen(p) -- InputObject.Position excludes the GUI inset; our ScreenGui ignores it
+	local inset = GuiService:GetGuiInset()
+	return Vector2.new(p.X, p.Y) + inset
+end
+
+local function round(x, places)
+	local m = 10 ^ (places or 0)
+	return math.floor(x * m + 0.5) / m
+end
+
+local toast
+local function notify(msg)
+	if not toast then
+		return
 	end
-	if fly.bg then
-		fly.bg:Destroy()
-		fly.bg = nil
+	S.toast_id = S.toast_id + 1
+	local id = S.toast_id
+	toast.Text = msg
+	toast.Visible = true
+	task.delay(2.2, function()
+		if S.toast_id == id and toast then
+			toast.Visible = false
+		end
+	end)
+end
+
+-- ===== features (logic only; UI wires into these) =====
+local fly = { bv = nil, bg = nil, up = false, down = false }
+local float = { bv = nil }
+local spin = { bav = nil }
+local wf = { run = false }
+local fling = { busy = false }
+local speed_orig = nil
+local rgb_orig = setmetatable({}, { __mode = "k" })
+local bighead = { hs = nil, hs_orig = nil, head = nil, size_orig = nil }
+
+local function destroy_ref(t, k)
+	if t[k] then
+		t[k]:Destroy()
+		t[k] = nil
 	end
 end
 
+-- fly: camera-relative; MoveDirection (thumbstick / WASD) projected on camera + vertical buttons
+local function fly_clear()
+	destroy_ref(fly, "bv")
+	destroy_ref(fly, "bg")
+end
+
 local function fly_stop()
-	fly_clear_movers()
+	fly_clear()
 	local _, hum = get_parts()
 	if hum then
 		hum.PlatformStand = false
 	end
 end
 
--- direction = camera-relative: MoveDirection (thumbstick or WASD) projected on camera, plus vertical buttons
 local function fly_step(hum, root)
 	if not fly.bv or fly.bv.Parent ~= root or not fly.bg or fly.bg.Parent ~= root then
-		fly_clear_movers()
+		fly_clear()
 		local bv = Instance.new("BodyVelocity")
 		bv.MaxForce = Vector3.new(1e9, 1e9, 1e9)
 		bv.Velocity = Vector3.zero
@@ -124,8 +187,7 @@ local function fly_step(hum, root)
 		fly.bv, fly.bg = bv, bg
 	end
 	hum.PlatformStand = true
-
-	local cam = Workspace.CurrentCamera
+	local cam = get_cam()
 	if not cam then
 		return
 	end
@@ -145,9 +207,8 @@ local function fly_step(hum, root)
 	if v.Magnitude > 1 then
 		v = v.Unit
 	end
-	fly.bv.Velocity = v * CFG.fly.speed
-
-	if spin.on then
+	fly.bv.Velocity = v * CFG.fly.val
+	if ON.spin then
 		fly.bg.MaxTorque = Vector3.zero
 	else
 		fly.bg.MaxTorque = Vector3.new(1e9, 1e9, 1e9)
@@ -157,37 +218,40 @@ local function fly_step(hum, root)
 	end
 end
 
-local function spin_stop()
-	if spin.bav then
-		spin.bav:Destroy()
-		spin.bav = nil
+local function float_step(root)
+	if not float.bv or float.bv.Parent ~= root then
+		destroy_ref(float, "bv")
+		local bv = Instance.new("BodyVelocity")
+		bv.MaxForce = Vector3.new(0, 1e9, 0)
+		bv.Velocity = Vector3.zero
+		bv.Parent = root
+		float.bv = bv
 	end
 end
 
 local function spin_step(root)
 	if not spin.bav or spin.bav.Parent ~= root then
-		spin_stop()
+		destroy_ref(spin, "bav")
 		local b = Instance.new("BodyAngularVelocity")
 		b.MaxTorque = Vector3.new(0, 1e9, 0)
 		b.P = 1e4
 		b.Parent = root
 		spin.bav = b
 	end
-	spin.bav.AngularVelocity = Vector3.new(0, CFG.spin.speed, 0)
+	spin.bav.AngularVelocity = Vector3.new(0, CFG.spin.val, 0)
 end
 
 local function speed_restore()
 	local _, hum = get_parts()
 	if hum then
-		hum.WalkSpeed = speed.original or 16
+		hum.WalkSpeed = speed_orig or 16
 	end
 end
 
--- walkfling: velocity spike on Heartbeat, restored on RenderStepped/Stepped so your own movement stays normal
 local function walkfling_start()
 	task.spawn(function()
 		local flip = 0.1
-		while wf.on and S.alive do
+		while wf.run and S.alive do
 			RunService.Heartbeat:Wait()
 			local _, _, root = get_parts()
 			if root then
@@ -216,11 +280,10 @@ local fling_offsets = {
 	Vector3.new(0, 0, -2),
 }
 
-local function fling_run()
+local function fling_run(tp)
 	if fling.busy then
 		return
 	end
-	local tp = fling.target
 	if not tp or tp.Parent ~= Players then
 		notify("Pick a player first")
 		return
@@ -258,7 +321,6 @@ local function fling_run()
 				RunService.Heartbeat:Wait()
 			end
 		end)
-		-- put ourselves back and kill leftover momentum
 		for _ = 1, 15 do
 			local _, _, me = get_parts()
 			if not me then
@@ -276,35 +338,262 @@ local function fling_run()
 	end)
 end
 
--- single per-frame driver for fly / speed / spin
-track(RunService.Heartbeat:Connect(function()
-	if not S.alive then
+local function teleport_to_player(tp)
+	if not tp or tp.Parent ~= Players then
+		notify("Pick a player first")
 		return
 	end
-	local _, hum, root = get_parts()
-	if not root then
+	local _, _, me = get_parts()
+	local troot = tp.Character and tp.Character:FindFirstChild("HumanoidRootPart")
+	if not me or not troot then
+		notify("Target or you has no character")
 		return
 	end
-	if speed.on then
-		hum.WalkSpeed = CFG.walk.speed
+	me.CFrame = CFrame.new(troot.Position + Vector3.new(0, 3, 0))
+end
+
+-- fun (local player only)
+local function rgb_step(char)
+	local c = Color3.fromHSV((os.clock() * 0.5) % 1, 1, 1)
+	for _, d in ipairs(char:GetDescendants()) do
+		if d:IsA("BasePart") and d.Name ~= "HumanoidRootPart" then
+			if rgb_orig[d] == nil then
+				rgb_orig[d] = d.Color
+			end
+			d.Color = c
+		end
 	end
-	if spin.on then
-		spin_step(root)
+end
+
+local function rgb_restore()
+	for part, col in pairs(rgb_orig) do
+		if part.Parent then
+			part.Color = col
+		end
 	end
-	if fly.on then
-		fly_step(hum, root)
+	rgb_orig = setmetatable({}, { __mode = "k" })
+end
+
+local function bighead_step(char, hum)
+	local hs = hum:FindFirstChild("HeadScale")
+	if hs then
+		if bighead.hs ~= hs then
+			bighead.hs = hs
+			bighead.hs_orig = hs.Value
+		end
+		if hs.Value ~= CFG.bighead_scale then
+			hs.Value = CFG.bighead_scale
+		end
+		return
+	end
+	local head = char:FindFirstChild("Head")
+	if head then
+		if bighead.head ~= head then
+			bighead.head = head
+			bighead.size_orig = head.Size
+		end
+		local want = bighead.size_orig * CFG.bighead_scale
+		if head.Size ~= want then
+			head.Size = want
+		end
+	end
+end
+
+local function bighead_restore()
+	if bighead.hs and bighead.hs.Parent and bighead.hs_orig then
+		bighead.hs.Value = bighead.hs_orig
+	end
+	if bighead.head and bighead.head.Parent and bighead.size_orig then
+		bighead.head.Size = bighead.size_orig
+	end
+	bighead.hs, bighead.hs_orig, bighead.head, bighead.size_orig = nil, nil, nil, nil
+end
+
+local function ensure_child(root, class, name)
+	local o = root:FindFirstChild(name)
+	if not o then
+		o = Instance.new(class)
+		o.Name = name
+		o.Parent = root
+	end
+	return o
+end
+
+local function remove_child(name)
+	local c = lp.Character
+	local root = c and c:FindFirstChild("HumanoidRootPart")
+	local o = root and root:FindFirstChild(name)
+	if o then
+		o:Destroy()
+	end
+end
+
+local function dance_start()
+	local c = lp.Character
+	local animate = c and c:FindFirstChild("Animate")
+	local pe = animate and animate:FindFirstChild("PlayEmote")
+	if not pe then
+		return false
+	end
+	local ok, res = pcall(function()
+		return pe:Invoke("dance")
+	end)
+	return ok and res ~= false
+end
+
+local function dance_stop()
+	local _, hum = get_parts()
+	local animator = hum and hum:FindFirstChildOfClass("Animator")
+	if not animator then
+		return
+	end
+	for _, tr in ipairs(animator:GetPlayingAnimationTracks()) do
+		local a = tr.Animation
+		local n = a and string.lower(a.Name) or ""
+		local pn = a and a.Parent and string.lower(a.Parent.Name) or ""
+		if n:find("dance", 1, true) or pn == "dance" then
+			tr:Stop()
+		end
+	end
+end
+
+-- tap to teleport (short tap only; drags rotate the camera and are ignored)
+local tap = { input = nil, t = 0, pos = nil }
+track(UserInputService.InputBegan:Connect(function(i, gp)
+	if gp or not S.alive or not ON.taptp or not is_pointer(i) then
+		return
+	end
+	tap.input, tap.t, tap.pos = i, os.clock(), Vector2.new(i.Position.X, i.Position.Y)
+end))
+track(UserInputService.InputEnded:Connect(function(i)
+	if not tap.input or not ON.taptp or not S.alive then
+		return
+	end
+	if i.UserInputType ~= tap.input.UserInputType then
+		return
+	end
+	if i.UserInputType == Enum.UserInputType.Touch and i ~= tap.input then
+		return
+	end
+	tap.input = nil
+	local p = Vector2.new(i.Position.X, i.Position.Y)
+	if os.clock() - tap.t > CFG.taptp.max_time or (p - tap.pos).Magnitude > CFG.taptp.max_move then
+		return
+	end
+	local cam = get_cam()
+	local char, _, root = get_parts()
+	if not cam or not root then
+		return
+	end
+	local rp = RaycastParams.new()
+	rp.FilterType = Enum.RaycastFilterType.Exclude
+	rp.FilterDescendantsInstances = { char }
+	local ray = cam:ScreenPointToRay(p.X, p.Y)
+	local hit = Workspace:Raycast(ray.Origin, ray.Direction * CFG.taptp.range, rp)
+	if hit then
+		root.CFrame = CFrame.new(hit.Position + Vector3.new(0, CFG.taptp.lift, 0)) * root.CFrame.Rotation
 	end
 end))
 
-track(UserInputService.JumpRequest:Connect(function()
-	if not (jump.on and S.alive) or fly.on then
-		return
+-- NDS helpers
+local nds = { disaster_get = nil, last_scan = 0 }
+
+local function find_disaster_source()
+	local kw = CFG.nds.disaster_keyword
+	for _, r in ipairs({ ReplicatedStorage, Workspace }) do
+		local n = 0
+		for k, v in pairs(r:GetAttributes()) do
+			if string.lower(k):find(kw, 1, true) then
+				return function()
+					return r:GetAttribute(k)
+				end
+			end
+		end
+		for _, d in ipairs(r:GetDescendants()) do
+			n = n + 1
+			if n > CFG.nds.scan_limit then
+				break
+			end
+			if d:IsA("StringValue") and string.lower(d.Name):find(kw, 1, true) then
+				return function()
+					return d.Value
+				end
+			end
+		end
 	end
-	local _, hum = get_parts()
-	if hum then
-		hum:ChangeState(Enum.HumanoidStateType.Jumping)
+	local pg = lp:FindFirstChildOfClass("PlayerGui")
+	if pg then
+		local n = 0
+		for _, d in ipairs(pg:GetDescendants()) do
+			n = n + 1
+			if n > CFG.nds.scan_limit then
+				break
+			end
+			if d:IsA("TextLabel") and string.lower(d.Name):find(kw, 1, true) then
+				return function()
+					return d.Text
+				end
+			end
+		end
 	end
-end))
+	return nil
+end
+
+local function read_disaster()
+	if nds.disaster_get then
+		local ok, v = pcall(nds.disaster_get)
+		if ok and v ~= nil and tostring(v) ~= "" then
+			return tostring(v)
+		end
+		nds.disaster_get = nil
+	end
+	if os.clock() - nds.last_scan > 3 then
+		nds.last_scan = os.clock()
+		nds.disaster_get = find_disaster_source()
+		if nds.disaster_get then
+			local ok, v = pcall(nds.disaster_get)
+			if ok and v ~= nil and tostring(v) ~= "" then
+				return tostring(v)
+			end
+		end
+	end
+	return nil
+end
+
+local function nofall_step(root)
+	local v = root.AssemblyLinearVelocity
+	if v.Y < -CFG.nds.fall_cap then
+		local rp = RaycastParams.new()
+		rp.FilterType = Enum.RaycastFilterType.Exclude
+		rp.FilterDescendantsInstances = { lp.Character }
+		local hit = Workspace:Raycast(root.Position, Vector3.new(0, -CFG.nds.ground_dist, 0), rp)
+		if hit then
+			root.AssemblyLinearVelocity = Vector3.new(v.X, -CFG.nds.fall_cap, v.Z)
+		end
+	end
+end
+
+-- ===== gui root =====
+local gui = Instance.new("ScreenGui")
+gui.Name = HttpService:GenerateGUID(false)
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.DisplayOrder = 999
+gui.IgnoreGuiInset = true
+local container
+do
+	local ok = pcall(function()
+		container = (gethui and gethui()) or CoreGui
+		gui.Parent = container
+	end)
+	if not ok or not gui.Parent then
+		container = lp:WaitForChild("PlayerGui")
+		gui.Parent = container
+	end
+end
+local esp_folder = Instance.new("Folder")
+esp_folder.Name = HttpService:GenerateGUID(false)
+esp_folder.Parent = container
 
 -- ===== ui helpers =====
 local function new(class, props, children)
@@ -331,8 +620,56 @@ local function stroke(color, thick)
 	return new("UIStroke", { Color = color, Thickness = thick, ApplyStrokeMode = Enum.ApplyStrokeMode.Border })
 end
 
-local function is_pointer(i)
-	return i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch
+local function tween(o, t, props, style, dir)
+	local tw = TweenService:Create(o, TweenInfo.new(t, style or Enum.EasingStyle.Quad, dir or Enum.EasingDirection.Out), props)
+	tw:Play()
+	return tw
+end
+
+-- theme: accent binds follow the picked color; "grad" entries show a gradient when enabled
+local accent_hooks = {}
+local grad_entries = {}
+
+local function bind_accent(obj, prop)
+	accent_hooks[#accent_hooks + 1] = function()
+		obj[prop] = T.accent
+	end
+	obj[prop] = T.accent
+end
+
+local function bind_grad(obj, prop, off_color)
+	local g = new("UIGradient", { Enabled = false, Parent = obj })
+	grad_entries[#grad_entries + 1] = { obj = obj, prop = prop, g = g, off = off_color }
+end
+
+local function apply_theme()
+	local c1 = Color3.fromHSV(UI.h, UI.s, UI.v)
+	local c2 = Color3.fromHSV((UI.h + 0.12) % 1, UI.s, UI.v)
+	T.accent = c1
+	for _, e in ipairs(grad_entries) do
+		if UI.gradient then
+			e.obj[e.prop] = Color3.new(1, 1, 1)
+			e.g.Color = ColorSequence.new(c1, c2)
+			e.g.Enabled = true
+		else
+			e.g.Enabled = false
+			e.obj[e.prop] = e.off or c1
+		end
+	end
+	for _, f in ipairs(accent_hooks) do
+		f()
+	end
+end
+
+local function fx_press(btn)
+	btn.MouseButton1Down:Connect(function()
+		tween(btn, 0.08, { BackgroundTransparency = 0.35 })
+	end)
+	local function up()
+		tween(btn, 0.15, { BackgroundTransparency = 0 })
+	end
+	btn.MouseButton1Up:Connect(up)
+	btn.MouseLeave:Connect(up)
 end
 
 local function make_draggable(handle, target, on_tap)
@@ -363,124 +700,384 @@ local function make_draggable(handle, target, on_tap)
 				moved = true
 			end
 			if moved then
-				local root_gui = target.Parent
-				local max_x = root_gui.AbsoluteSize.X - target.AbsoluteSize.X
-				local max_y = root_gui.AbsoluteSize.Y - target.AbsoluteSize.Y
-				local nx = math.clamp(start_ui.X.Offset + d.X, 0, math.max(max_x, 0))
-				local ny = math.clamp(start_ui.Y.Offset + d.Y, 0, math.max(max_y, 0))
-				target.Position = UDim2.fromOffset(nx, ny)
+				local vp = gui.AbsoluteSize
+				local max_x = vp.X - target.AbsoluteSize.X
+				local max_y = vp.Y - target.AbsoluteSize.Y
+				target.Position = UDim2.fromOffset(
+					math.clamp(start_ui.X.Offset + d.X, 0, math.max(max_x, 0)),
+					math.clamp(start_ui.Y.Offset + d.Y, 0, math.max(max_y, 0))
+				)
 			end
 		end
 	end))
 end
 
--- ===== ui =====
-local gui = new("ScreenGui", {
-	Name = HttpService:GenerateGUID(false),
-	ResetOnSpawn = false,
-	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
-	DisplayOrder = 999,
-	IgnoreGuiInset = true,
+-- ===== loading screen =====
+local loading = new("CanvasGroup", {
+	Size = UDim2.fromScale(1, 1),
+	BackgroundColor3 = T.bg,
+	BorderSizePixel = 0,
+	ZIndex = 100,
+	Active = true,
+	Parent = gui,
 })
-local parented = pcall(function()
-	gui.Parent = (gethui and gethui()) or CoreGui
+local load_title = new("TextLabel", {
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Size = UDim2.fromOffset(300, 60),
+	Position = UDim2.new(0.5, 0, 0.5, -30),
+	BackgroundTransparency = 1,
+	Text = "FLIZER",
+	TextColor3 = Color3.new(1, 1, 1),
+	Font = Enum.Font.GothamBlack,
+	TextSize = 44,
+	TextTransparency = 1,
+	Parent = loading,
+})
+local load_title_grad = new("UIGradient", {
+	Color = ColorSequence.new(T.accent, Color3.fromRGB(90, 200, 255)),
+	Parent = load_title,
+})
+local load_track = new("Frame", {
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Size = UDim2.fromOffset(240, 6),
+	Position = UDim2.new(0.5, 0, 0.5, 20),
+	BackgroundColor3 = T.panel2,
+	BorderSizePixel = 0,
+	Parent = loading,
+}, { corner(3) })
+local load_fill = new("Frame", {
+	Size = UDim2.fromScale(0, 1),
+	BackgroundColor3 = T.accent,
+	BorderSizePixel = 0,
+	Parent = load_track,
+}, { corner(3) })
+local load_status = new("TextLabel", {
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Size = UDim2.fromOffset(300, 20),
+	Position = UDim2.new(0.5, 0, 0.5, 42),
+	BackgroundTransparency = 1,
+	Text = "Starting",
+	TextColor3 = T.dim,
+	Font = Enum.Font.Gotham,
+	TextSize = 13,
+	Parent = loading,
+})
+local load_conn = RunService.Heartbeat:Connect(function()
+	load_title_grad.Rotation = (os.clock() * 90) % 360
 end)
-if not parented or not gui.Parent then
-	gui.Parent = lp:WaitForChild("PlayerGui")
+tween(load_title, 0.6, { TextTransparency = 0 })
+
+local function stage(frac, text)
+	load_status.Text = text
+	tween(load_fill, 0.35, { Size = UDim2.fromScale(frac, 1) })
+	task.wait(0.28)
 end
 
-local WIN_W, WIN_H, BAR_H = 300, 390, 38
+stage(0.12, "Building interface")
+
+-- ===== window =====
+local U = CFG.ui
+local cam0 = get_cam()
+local vp0 = cam0 and cam0.ViewportSize or Vector2.new(850, 400)
+local base_w = math.clamp(vp0.X * U.w_frac, U.min_w, U.max_w)
+local base_h = math.clamp(vp0.Y * U.h_frac, U.min_h, U.max_h)
+local BAR_H, SIDE_W = U.bar_h, U.side_w
+local cur_scale = 1
+local minimized = false
+local window_open = false
+
 local window = new("Frame", {
-	Size = UDim2.fromOffset(WIN_W, WIN_H),
-	Position = UDim2.fromOffset(20, 70),
-	BackgroundColor3 = T.bg,
+	Size = UDim2.fromOffset(base_w, base_h),
+	Position = UDim2.fromOffset(math.max((vp0.X - base_w) / 2, 0), math.max((vp0.Y - base_h) / 2, 0)),
+	BackgroundTransparency = 1,
+	Visible = false,
 	Parent = gui,
-}, { corner(12), stroke(T.accent, 1.5) })
+})
+local canvas = new("CanvasGroup", {
+	Size = UDim2.fromOffset(base_w, base_h),
+	BackgroundColor3 = T.bg,
+	BorderSizePixel = 0,
+	Active = true,
+	GroupTransparency = 1,
+	Parent = window,
+}, { corner(12) })
+local uiscale = new("UIScale", { Scale = 1, Parent = canvas })
+local win_stroke = stroke(T.accent, 1.5)
+win_stroke.Parent = canvas
+bind_grad(win_stroke, "Color", nil)
 
 local bar = new("Frame", {
 	Size = UDim2.new(1, 0, 0, BAR_H),
 	BackgroundColor3 = T.panel,
-	Parent = window,
-}, { corner(12) })
+	BorderSizePixel = 0,
+	Parent = canvas,
+})
+bind_grad(bar, "BackgroundColor3", T.panel)
 new("TextLabel", {
 	Size = UDim2.new(1, -90, 1, 0),
 	Position = UDim2.fromOffset(14, 0),
 	BackgroundTransparency = 1,
 	Text = CFG.title,
 	TextColor3 = T.text,
-	Font = Enum.Font.GothamBold,
-	TextSize = 15,
+	Font = Enum.Font.GothamBlack,
+	TextSize = 16,
 	TextXAlignment = Enum.TextXAlignment.Left,
 	Parent = bar,
 })
-
 local function bar_button(text, x_off, color)
-	return new("TextButton", {
-		Size = UDim2.fromOffset(28, 26),
-		Position = UDim2.new(1, x_off, 0.5, -13),
+	local b = new("TextButton", {
+		Size = UDim2.fromOffset(28, 24),
+		Position = UDim2.new(1, x_off, 0.5, -12),
 		BackgroundColor3 = color,
 		Text = text,
 		TextColor3 = T.text,
 		Font = Enum.Font.GothamBold,
 		TextSize = 16,
-		AutoButtonColor = true,
+		AutoButtonColor = false,
 		Parent = bar,
 	}, { corner(7) })
+	fx_press(b)
+	return b
 end
 local btn_min = bar_button("-", -68, T.panel2)
 local btn_close = bar_button("x", -36, T.danger)
 
-local body = new("ScrollingFrame", {
-	Size = UDim2.new(1, -12, 1, -(BAR_H + 10)),
-	Position = UDim2.fromOffset(6, BAR_H + 4),
-	BackgroundTransparency = 1,
+local side = new("ScrollingFrame", {
+	Size = UDim2.new(0, SIDE_W, 1, -BAR_H),
+	Position = UDim2.fromOffset(0, BAR_H),
+	BackgroundColor3 = T.panel,
 	BorderSizePixel = 0,
-	ScrollBarThickness = 3,
-	ScrollBarImageColor3 = T.accent,
+	ScrollBarThickness = 0,
 	CanvasSize = UDim2.new(),
 	AutomaticCanvasSize = Enum.AutomaticSize.Y,
-	ScrollingDirection = Enum.ScrollingDirection.Y,
-	Parent = window,
+	Parent = canvas,
 }, {
-	new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }),
-	new("UIPadding", { PaddingBottom = UDim.new(0, 6) }),
+	new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }),
+	new("UIPadding", { PaddingTop = UDim.new(0, 8), PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6) }),
+})
+local content = new("Frame", {
+	Size = UDim2.new(1, -(SIDE_W + 10), 1, -(BAR_H + 10)),
+	Position = UDim2.fromOffset(SIDE_W + 6, BAR_H + 6),
+	BackgroundTransparency = 1,
+	ClipsDescendants = true,
+	Parent = canvas,
 })
 
-local order = 0
-local function next_order()
-	order = order + 1
-	return order
+-- window state helpers
+local function window_size_for(h)
+	return UDim2.fromOffset(base_w * cur_scale, h * cur_scale)
 end
 
-local function add_section(text)
-	new("TextLabel", {
+local function reclamp_window()
+	local vp = gui.AbsoluteSize
+	local w, h = base_w * cur_scale, (minimized and BAR_H or base_h) * cur_scale
+	window.Position = UDim2.fromOffset(
+		math.clamp(window.Position.X.Offset, 0, math.max(vp.X - w, 0)),
+		math.clamp(window.Position.Y.Offset, 0, math.max(vp.Y - h, 0))
+	)
+end
+
+local function apply_scale()
+	local cam = get_cam()
+	local vp = cam and cam.ViewportSize or vp0
+	cur_scale = math.min(CFG.scale.val, vp.X * 0.98 / base_w, vp.Y * 0.98 / base_h)
+	uiscale.Scale = cur_scale
+	local h = minimized and BAR_H or base_h
+	window.Size = window_size_for(h)
+	canvas.Size = UDim2.fromOffset(base_w, h)
+	reclamp_window()
+end
+
+local function show_window(v)
+	if v == window_open then
+		return
+	end
+	window_open = v
+	if v then
+		window.Visible = true
+		canvas.GroupTransparency = 1
+		uiscale.Scale = cur_scale * 0.9
+		tween(canvas, 0.22, { GroupTransparency = 0 })
+		tween(uiscale, 0.28, { Scale = cur_scale }, Enum.EasingStyle.Back)
+	else
+		tween(canvas, 0.15, { GroupTransparency = 1 })
+		tween(uiscale, 0.15, { Scale = cur_scale * 0.9 })
+		task.delay(0.17, function()
+			if not window_open then
+				window.Visible = false
+			end
+		end)
+	end
+end
+
+local function set_minimized(v)
+	minimized = v
+	local h = v and BAR_H or base_h
+	tween(window, 0.2, { Size = window_size_for(h) })
+	tween(canvas, 0.2, { Size = UDim2.fromOffset(base_w, h) })
+	side.Visible = not v
+	content.Visible = not v
+end
+
+-- ===== pages / tabs =====
+local TAB_NAMES = { "Settings", "Movement", "Fun", "Game", "Visual", "Info", "Credits" }
+local pages, tabs = {}, {}
+local current_tab = nil
+
+local function make_page(name)
+	local pg = new("ScrollingFrame", {
+		Name = name,
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ScrollBarThickness = 3,
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+		Visible = false,
+		Parent = content,
+	}, {
+		new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }),
+		new("UIPadding", { PaddingBottom = UDim.new(0, 8), PaddingRight = UDim.new(0, 4) }),
+	})
+	bind_accent(pg, "ScrollBarImageColor3")
+	pages[name] = pg
+	return pg
+end
+
+local function select_tab(name)
+	if current_tab == name then
+		return
+	end
+	current_tab = name
+	for n, t in pairs(tabs) do
+		local on = n == name
+		tween(t.btn, 0.18, { BackgroundTransparency = on and 0 or 1, TextColor3 = on and T.text or T.dim })
+		tween(t.ind, 0.18, { Size = UDim2.new(0, 3, on and 0.6 or 0, 0) })
+	end
+	for n, pg in pairs(pages) do
+		pg.Visible = n == name
+	end
+	local pg = pages[name]
+	pg.Position = UDim2.fromOffset(20, 0)
+	tween(pg, 0.22, { Position = UDim2.fromOffset(0, 0) })
+end
+
+for idx, name in ipairs(TAB_NAMES) do
+	make_page(name)
+	local btn = new("TextButton", {
+		Size = UDim2.new(1, 0, 0, 32),
+		BackgroundColor3 = T.panel2,
+		BackgroundTransparency = 1,
+		Text = "   " .. name,
+		TextColor3 = T.dim,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 14,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		AutoButtonColor = false,
+		LayoutOrder = idx,
+		Parent = side,
+	}, { corner(8) })
+	local ind = new("Frame", {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Size = UDim2.new(0, 3, 0, 0),
+		Position = UDim2.new(0, 2, 0.5, 0),
+		BorderSizePixel = 0,
+		Parent = btn,
+	}, { corner(2) })
+	bind_accent(ind, "BackgroundColor3")
+	btn.Activated:Connect(function()
+		select_tab(name)
+	end)
+	tabs[name] = { btn = btn, ind = ind }
+end
+
+-- ===== row builders =====
+local order_of = setmetatable({}, { __mode = "k" })
+local function next_order(parent)
+	order_of[parent] = (order_of[parent] or 0) + 1
+	return order_of[parent]
+end
+
+local function make_group(parent)
+	return new("Frame", {
+		Size = UDim2.new(1, -6, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		LayoutOrder = next_order(parent),
+		Parent = parent,
+	}, { new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }) })
+end
+
+local function add_section(parent, text)
+	local l = new("TextLabel", {
 		Size = UDim2.new(1, -6, 0, 20),
 		BackgroundTransparency = 1,
 		Text = string.upper(text),
-		TextColor3 = T.accent,
 		Font = Enum.Font.GothamBold,
 		TextSize = 11,
 		TextXAlignment = Enum.TextXAlignment.Left,
-		LayoutOrder = next_order(),
-		Parent = body,
+		LayoutOrder = next_order(parent),
+		Parent = parent,
+	})
+	bind_accent(l, "TextColor3")
+	return l
+end
+
+local function add_text(parent, text, color)
+	return new("TextLabel", {
+		Size = UDim2.new(1, -6, 0, 22),
+		BackgroundTransparency = 1,
+		Text = text,
+		TextColor3 = color or T.text,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 14,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextWrapped = true,
+		LayoutOrder = next_order(parent),
+		Parent = parent,
 	})
 end
 
-local function add_toggle(text, cb)
+local update_counts = function() end
+
+local function mod_set(key, v)
+	local m = Mods[key]
+	if not m or m.gated then
+		return
+	end
+	v = v and true or false
+	ON[key] = v
+	for _, view in ipairs(m.views) do
+		view(v)
+	end
+	if m.on_change then
+		local ok, err = pcall(m.on_change, v)
+		if not ok then
+			warnf(key, err)
+		end
+	end
+	update_counts()
+end
+
+-- opts: on_change, gated (reason string), game ("rivals"/"nds"), setting (bool, not counted as a mod)
+local function add_toggle(parent, key, text, opts)
+	opts = opts or {}
 	local row = new("TextButton", {
-		Size = UDim2.new(1, -6, 0, 38),
+		Size = UDim2.new(1, -6, 0, 36),
 		BackgroundColor3 = T.panel,
 		AutoButtonColor = false,
 		Text = "",
-		LayoutOrder = next_order(),
-		Parent = body,
+		LayoutOrder = next_order(parent),
+		Parent = parent,
 	}, { corner(8) })
+	fx_press(row)
 	new("TextLabel", {
 		Size = UDim2.new(1, -70, 1, 0),
 		Position = UDim2.fromOffset(12, 0),
 		BackgroundTransparency = 1,
-		Text = text,
-		TextColor3 = T.text,
+		Text = text .. (opts.gated and "  [locked]" or ""),
+		TextColor3 = opts.gated and T.dim or T.text,
 		Font = Enum.Font.GothamMedium,
 		TextSize = 14,
 		TextXAlignment = Enum.TextXAlignment.Left,
@@ -498,30 +1095,51 @@ local function add_toggle(text, cb)
 		BackgroundColor3 = Color3.new(1, 1, 1),
 		Parent = pill,
 	}, { corner(8) })
-	local state = false
-	local function set(v)
-		state = v
-		TweenService:Create(pill, TweenInfo.new(0.15), { BackgroundColor3 = v and T.accent or T.off }):Play()
-		TweenService:Create(knob, TweenInfo.new(0.15), {
-			Position = v and UDim2.fromOffset(22, 2) or UDim2.fromOffset(2, 2),
-		}):Play()
-		cb(v)
+
+	if opts.gated then
+		pill.BackgroundTransparency = 0.5
+		knob.BackgroundTransparency = 0.5
+		row.Activated:Connect(function()
+			notify(opts.gated)
+		end)
+		if not Mods[key] then
+			Mods[key] = { views = {}, gated = true, game = opts.game }
+		end
+		return
+	end
+
+	local m = Mods[key]
+	if not m then
+		m = { views = {}, game = opts.game, setting = opts.setting, on_change = opts.on_change }
+		Mods[key] = m
+		ON[key] = false
+	end
+	local function view(v)
+		tween(pill, 0.15, { BackgroundColor3 = v and T.accent or T.off })
+		tween(knob, 0.15, { Position = v and UDim2.fromOffset(22, 2) or UDim2.fromOffset(2, 2) })
+	end
+	m.views[#m.views + 1] = view
+	accent_hooks[#accent_hooks + 1] = function()
+		pill.BackgroundColor3 = ON[key] and T.accent or T.off
 	end
 	row.Activated:Connect(function()
-		set(not state)
+		mod_set(key, not ON[key])
 	end)
-	return set
+	view(ON[key])
 end
 
-local function add_stepper(text, c)
+local function add_stepper(parent, key, text, c, fmt, on_change)
+	fmt = fmt or function(x)
+		return tostring(x)
+	end
 	local row = new("Frame", {
-		Size = UDim2.new(1, -6, 0, 38),
+		Size = UDim2.new(1, -6, 0, 36),
 		BackgroundColor3 = T.panel,
-		LayoutOrder = next_order(),
-		Parent = body,
+		LayoutOrder = next_order(parent),
+		Parent = parent,
 	}, { corner(8) })
 	new("TextLabel", {
-		Size = UDim2.new(1, -150, 1, 0),
+		Size = UDim2.new(1, -170, 1, 0),
 		Position = UDim2.fromOffset(12, 0),
 		BackgroundTransparency = 1,
 		Text = text,
@@ -532,15 +1150,25 @@ local function add_stepper(text, c)
 		Parent = row,
 	})
 	local val = new("TextLabel", {
-		Size = UDim2.fromOffset(44, 26),
-		Position = UDim2.new(1, -92, 0.5, -13),
+		Size = UDim2.fromOffset(56, 26),
+		Position = UDim2.new(1, -100, 0.5, -13),
 		BackgroundTransparency = 1,
-		Text = tostring(c.speed),
+		Text = fmt(c.val),
 		TextColor3 = T.text,
 		Font = Enum.Font.GothamBold,
 		TextSize = 14,
 		Parent = row,
 	})
+	local function refresh()
+		val.Text = fmt(c.val)
+	end
+	local function change(delta)
+		c.val = round(math.clamp(c.val + delta * c.step, c.min, c.max), 3)
+		refresh()
+		if on_change then
+			on_change(c.val)
+		end
+	end
 	local function mk(label, x, delta)
 		local b = new("TextButton", {
 			Size = UDim2.fromOffset(30, 26),
@@ -550,153 +1178,959 @@ local function add_stepper(text, c)
 			TextColor3 = T.text,
 			Font = Enum.Font.GothamBold,
 			TextSize = 16,
+			AutoButtonColor = false,
 			Parent = row,
 		}, { corner(7) })
+		fx_press(b)
 		b.Activated:Connect(function()
-			c.speed = math.clamp(c.speed + delta * c.step, c.min, c.max)
-			val.Text = tostring(c.speed)
+			change(delta)
 		end)
 	end
-	mk("-", -126, -1)
+	mk("-", -132, -1)
 	mk("+", -42, 1)
+	steppers[key] = { c = c, refresh = refresh, on_change = on_change }
 end
 
-local function add_button(text, color, cb)
+local function add_button(parent, text, color, cb, accent)
 	local b = new("TextButton", {
-		Size = UDim2.new(1, -6, 0, 36),
+		Size = UDim2.new(1, -6, 0, 34),
 		BackgroundColor3 = color,
 		Text = text,
 		TextColor3 = T.text,
 		Font = Enum.Font.GothamBold,
 		TextSize = 14,
-		LayoutOrder = next_order(),
-		Parent = body,
+		AutoButtonColor = false,
+		LayoutOrder = next_order(parent),
+		Parent = parent,
 	}, { corner(8) })
+	if accent then
+		bind_accent(b, "BackgroundColor3")
+	end
+	fx_press(b)
 	b.Activated:Connect(cb)
 	return b
 end
 
--- movement
-add_section("Movement")
-add_toggle("Fly", function(on)
-	fly.on = on
-	fly.up, fly.down = false, false
-	if not on then
-		fly_stop()
-	end
-end)
-add_stepper("Fly speed", CFG.fly)
-add_toggle("Speed", function(on)
-	speed.on = on
-	if on then
-		local _, hum = get_parts()
-		if hum and not speed.original then
-			speed.original = hum.WalkSpeed
+-- player dropdown (collapsible list of every player)
+local dropdowns = {}
+local function add_player_dropdown(parent)
+	local sel = { player = nil }
+	local open = false
+	local box = new("Frame", {
+		Size = UDim2.new(1, -6, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		LayoutOrder = next_order(parent),
+		Parent = parent,
+	}, { new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }) })
+	local head = new("TextButton", {
+		Size = UDim2.new(1, 0, 0, 34),
+		BackgroundColor3 = T.panel,
+		Text = "",
+		AutoButtonColor = false,
+		LayoutOrder = 1,
+		Parent = box,
+	}, { corner(8) })
+	fx_press(head)
+	local head_lbl = new("TextLabel", {
+		Size = UDim2.new(1, -40, 1, 0),
+		Position = UDim2.fromOffset(12, 0),
+		BackgroundTransparency = 1,
+		Text = "Select player",
+		TextColor3 = T.text,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 13,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Parent = head,
+	})
+	local arrow = new("TextLabel", {
+		Size = UDim2.fromOffset(24, 34),
+		Position = UDim2.new(1, -30, 0, 0),
+		BackgroundTransparency = 1,
+		Text = "v",
+		TextColor3 = T.dim,
+		Font = Enum.Font.GothamBold,
+		TextSize = 14,
+		Parent = head,
+	})
+	local list = new("ScrollingFrame", {
+		Size = UDim2.new(1, 0, 0, 0),
+		BackgroundColor3 = T.panel,
+		BorderSizePixel = 0,
+		ScrollBarThickness = 3,
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		ClipsDescendants = true,
+		Visible = false,
+		LayoutOrder = 2,
+		Parent = box,
+	}, {
+		corner(8),
+		new("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.Name }),
+		new("UIPadding", {
+			PaddingTop = UDim.new(0, 4),
+			PaddingLeft = UDim.new(0, 4),
+			PaddingRight = UDim.new(0, 8),
+			PaddingBottom = UDim.new(0, 4),
+		}),
+	})
+	local buttons = {}
+	local function paint()
+		for p, b in pairs(buttons) do
+			b.BackgroundColor3 = (p == sel.player) and T.accent or T.panel2
 		end
-	else
-		speed_restore()
-		speed.original = nil
+		head_lbl.Text = sel.player and (sel.player.DisplayName .. " (@" .. sel.player.Name .. ")") or "Select player"
 	end
-end)
-add_stepper("Walk speed", CFG.walk)
-add_toggle("Infinite jump", function(on)
-	jump.on = on
-end)
-add_toggle("Spin", function(on)
-	spin.on = on
-	if not on then
-		spin_stop()
+	accent_hooks[#accent_hooks + 1] = paint
+	local function set_open(v)
+		open = v
+		arrow.Text = v and "^" or "v"
+		if v then
+			list.Visible = true
+			tween(list, 0.2, { Size = UDim2.new(1, 0, 0, 110) })
+		else
+			tween(list, 0.15, { Size = UDim2.new(1, 0, 0, 0) })
+			task.delay(0.16, function()
+				if not open then
+					list.Visible = false
+				end
+			end)
+		end
 	end
-end)
-add_stepper("Spin speed", CFG.spin)
+	head.Activated:Connect(function()
+		set_open(not open)
+	end)
+	local function add(p)
+		if p == lp or buttons[p] then
+			return
+		end
+		local b = new("TextButton", {
+			Name = string.lower(p.Name),
+			Size = UDim2.new(1, 0, 0, 26),
+			BackgroundColor3 = T.panel2,
+			Text = p.DisplayName .. " (@" .. p.Name .. ")",
+			TextColor3 = T.text,
+			Font = Enum.Font.Gotham,
+			TextSize = 12,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+			AutoButtonColor = false,
+			Parent = list,
+		}, { corner(6) })
+		b.Activated:Connect(function()
+			sel.player = p
+			paint()
+			set_open(false)
+		end)
+		buttons[p] = b
+		paint()
+	end
+	local function remove(p)
+		if buttons[p] then
+			buttons[p]:Destroy()
+			buttons[p] = nil
+		end
+		if sel.player == p then
+			sel.player = nil
+		end
+		paint()
+	end
+	dropdowns[#dropdowns + 1] = { add = add, remove = remove }
+	for _, p in ipairs(Players:GetPlayers()) do
+		add(p)
+	end
+	return sel
+end
 
--- fling
-add_section("Fling")
-add_toggle("Walkfling", function(on)
-	wf.on = on
-	if on then
-		walkfling_start()
+track(Players.PlayerAdded:Connect(function(p)
+	for _, d in ipairs(dropdowns) do
+		d.add(p)
 	end
-end)
+end))
+track(Players.PlayerRemoving:Connect(function(p)
+	for _, d in ipairs(dropdowns) do
+		d.remove(p)
+	end
+end))
 
-local plist = new("ScrollingFrame", {
-	Size = UDim2.new(1, -6, 0, 110),
-	BackgroundColor3 = T.panel,
-	BorderSizePixel = 0,
-	ScrollBarThickness = 3,
-	CanvasSize = UDim2.new(),
-	AutomaticCanvasSize = Enum.AutomaticSize.Y,
-	LayoutOrder = next_order(),
-	Parent = body,
-}, {
-	corner(8),
-	new("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.Name }),
-	new("UIPadding", {
-		PaddingTop = UDim.new(0, 4),
-		PaddingLeft = UDim.new(0, 4),
-		PaddingRight = UDim.new(0, 8),
-		PaddingBottom = UDim.new(0, 4),
-	}),
+-- color picker (SV square + hue bar)
+local picker_refresh = function() end
+local function build_picker(parent, page)
+	local holder = new("Frame", {
+		Size = UDim2.new(1, -6, 0, 150),
+		BackgroundColor3 = T.panel,
+		LayoutOrder = next_order(parent),
+		Parent = parent,
+	}, { corner(8) })
+	local sv = new("Frame", {
+		Size = UDim2.fromOffset(170, 120),
+		Position = UDim2.fromOffset(12, 15),
+		BackgroundColor3 = Color3.fromHSV(UI.h, 1, 1),
+		BorderSizePixel = 0,
+		ClipsDescendants = true,
+		Active = true,
+		Parent = holder,
+	}, { corner(6) })
+	new("Frame", {
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BorderSizePixel = 0,
+		Parent = sv,
+	}, { new("UIGradient", { Transparency = NumberSequence.new(0, 1) }) })
+	new("Frame", {
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = Color3.new(0, 0, 0),
+		BorderSizePixel = 0,
+		Parent = sv,
+	}, { new("UIGradient", { Rotation = 90, Transparency = NumberSequence.new(1, 0) }) })
+	local sv_knob = new("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Size = UDim2.fromOffset(12, 12),
+		BackgroundTransparency = 1,
+		ZIndex = 3,
+		Parent = sv,
+	}, { corner(6), stroke(Color3.new(1, 1, 1), 2) })
+
+	local hue = new("Frame", {
+		Size = UDim2.fromOffset(18, 120),
+		Position = UDim2.fromOffset(192, 15),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BorderSizePixel = 0,
+		Active = true,
+		Parent = holder,
+	}, { corner(6) })
+	local keys = {}
+	for k = 0, 6 do
+		keys[#keys + 1] = ColorSequenceKeypoint.new(k / 6, Color3.fromHSV((k % 6) / 6, 1, 1))
+	end
+	new("UIGradient", { Rotation = 90, Color = ColorSequence.new(keys), Parent = hue })
+	local hue_knob = new("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Size = UDim2.new(1, 6, 0, 6),
+		Position = UDim2.fromScale(0.5, 0),
+		BackgroundTransparency = 1,
+		ZIndex = 3,
+		Parent = hue,
+	}, { corner(3), stroke(Color3.new(1, 1, 1), 2) })
+
+	local swatch = new("Frame", {
+		Size = UDim2.fromOffset(60, 60),
+		Position = UDim2.fromOffset(224, 15),
+		BackgroundColor3 = T.accent,
+		BorderSizePixel = 0,
+		Parent = holder,
+	}, { corner(8) })
+	local hex = new("TextLabel", {
+		Size = UDim2.fromOffset(60, 20),
+		Position = UDim2.fromOffset(224, 80),
+		BackgroundTransparency = 1,
+		Text = "",
+		TextColor3 = T.dim,
+		Font = Enum.Font.Code,
+		TextSize = 12,
+		Parent = holder,
+	})
+
+	picker_refresh = function()
+		sv.BackgroundColor3 = Color3.fromHSV(UI.h, 1, 1)
+		sv_knob.Position = UDim2.fromScale(UI.s, 1 - UI.v)
+		hue_knob.Position = UDim2.fromScale(0.5, UI.h)
+		local c = Color3.fromHSV(UI.h, UI.s, UI.v)
+		swatch.BackgroundColor3 = c
+		hex.Text = "#" .. c:ToHex()
+	end
+
+	local mode = nil
+	local function upd(i)
+		local p = to_screen(i.Position)
+		if mode == "sv" then
+			local rx = math.clamp((p.X - sv.AbsolutePosition.X) / math.max(sv.AbsoluteSize.X, 1), 0, 1)
+			local ry = math.clamp((p.Y - sv.AbsolutePosition.Y) / math.max(sv.AbsoluteSize.Y, 1), 0, 1)
+			UI.s, UI.v = rx, 1 - ry
+		elseif mode == "hue" then
+			UI.h = math.clamp((p.Y - hue.AbsolutePosition.Y) / math.max(hue.AbsoluteSize.Y, 1), 0, 0.999)
+		end
+		apply_theme()
+		picker_refresh()
+	end
+	local function begin(m)
+		return function(i)
+			if is_pointer(i) then
+				mode = m
+				page.ScrollingEnabled = false
+				upd(i)
+			end
+		end
+	end
+	sv.InputBegan:Connect(begin("sv"))
+	hue.InputBegan:Connect(begin("hue"))
+	track(UserInputService.InputChanged:Connect(function(i)
+		if mode and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+			upd(i)
+		end
+	end))
+	track(UserInputService.InputEnded:Connect(function(i)
+		if mode and is_pointer(i) then
+			mode = nil
+			page.ScrollingEnabled = true
+		end
+	end))
+	picker_refresh()
+end
+
+-- ===== visuals: ESP =====
+local esp_objs = {}
+local tracer_layer = new("Frame", {
+	Size = UDim2.fromScale(1, 1),
+	BackgroundTransparency = 1,
+	Parent = gui,
 })
 
-local player_buttons = {}
-local function paint_players()
-	for p, b in pairs(player_buttons) do
-		b.BackgroundColor3 = (p == fling.target) and T.accent or T.panel2
+local function esp_destroy(o)
+	for _, k in ipairs({ "hl", "box", "name", "tracer" }) do
+		if o[k] then
+			o[k]:Destroy()
+			o[k] = nil
+		end
 	end
 end
 
-local function remove_player_button(p)
-	local b = player_buttons[p]
-	if b then
-		b:Destroy()
-		player_buttons[p] = nil
-	end
-	if fling.target == p then
-		fling.target = nil
-	end
-end
-
-local function add_player_button(p)
-	if p == lp or player_buttons[p] then
+local function esp_update(p, o, cam, col)
+	local ch = p.Character
+	local root = ch and ch:FindFirstChild("HumanoidRootPart")
+	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+	if not (root and hum and hum.Health > 0) then
+		esp_destroy(o)
 		return
 	end
-	local b = new("TextButton", {
-		Name = string.lower(p.Name),
-		Size = UDim2.new(1, 0, 0, 26),
-		BackgroundColor3 = T.panel2,
-		Text = p.DisplayName .. " (@" .. p.Name .. ")",
-		TextColor3 = T.text,
-		Font = Enum.Font.Gotham,
-		TextSize = 12,
-		TextTruncate = Enum.TextTruncate.AtEnd,
-		Parent = plist,
-	}, { corner(6) })
-	b.Activated:Connect(function()
-		fling.target = p
-		paint_players()
-	end)
-	player_buttons[p] = b
+	if ON.chams then
+		if not o.hl or o.hl.Adornee ~= ch then
+			if o.hl then
+				o.hl:Destroy()
+			end
+			o.hl = new("Highlight", {
+				Adornee = ch,
+				FillTransparency = 0.5,
+				OutlineTransparency = 0,
+				DepthMode = Enum.HighlightDepthMode.AlwaysOnTop,
+				Parent = esp_folder,
+			})
+		end
+		o.hl.FillColor, o.hl.OutlineColor = col, col
+	elseif o.hl then
+		o.hl:Destroy()
+		o.hl = nil
+	end
+	if ON.box then
+		if not o.box or o.box.Adornee ~= root then
+			if o.box then
+				o.box:Destroy()
+			end
+			o.box = new("BillboardGui", {
+				Adornee = root,
+				AlwaysOnTop = true,
+				Size = UDim2.new(4, 0, 6, 0),
+				Parent = esp_folder,
+			})
+			o.box_stroke = new("UIStroke", { Thickness = 1.5 })
+			new("Frame", {
+				BackgroundTransparency = 1,
+				Size = UDim2.fromScale(1, 1),
+				Parent = o.box,
+			}, { o.box_stroke })
+		end
+		o.box_stroke.Color = col
+	elseif o.box then
+		o.box:Destroy()
+		o.box = nil
+	end
+	if ON.nameesp then
+		if not o.name or o.name.Adornee ~= root then
+			if o.name then
+				o.name:Destroy()
+			end
+			o.name = new("BillboardGui", {
+				Adornee = root,
+				AlwaysOnTop = true,
+				Size = UDim2.fromOffset(200, 18),
+				StudsOffset = Vector3.new(0, 3.6, 0),
+				Parent = esp_folder,
+			})
+			o.name_lbl = new("TextLabel", {
+				Size = UDim2.fromScale(1, 1),
+				BackgroundTransparency = 1,
+				Font = Enum.Font.GothamBold,
+				TextSize = 13,
+				TextStrokeTransparency = 0,
+				Parent = o.name,
+			})
+		end
+		local dist = math.floor((cam.CFrame.Position - root.Position).Magnitude)
+		o.name_lbl.Text = p.DisplayName .. " [" .. dist .. "]"
+		o.name_lbl.TextColor3 = col
+	elseif o.name then
+		o.name:Destroy()
+		o.name = nil
+	end
+	if ON.tracers then
+		local sp, onscreen = cam:WorldToViewportPoint(root.Position)
+		if sp.Z > 0 then
+			if not o.tracer then
+				o.tracer = new("Frame", {
+					AnchorPoint = Vector2.new(0.5, 0.5),
+					BorderSizePixel = 0,
+					Parent = tracer_layer,
+				})
+			end
+			local vp = cam.ViewportSize
+			local a = Vector2.new(vp.X / 2, vp.Y)
+			local b = Vector2.new(sp.X, sp.Y)
+			local d = b - a
+			o.tracer.Visible = true
+			o.tracer.BackgroundColor3 = col
+			o.tracer.Size = UDim2.fromOffset(d.Magnitude, 1.5)
+			o.tracer.Position = UDim2.fromOffset((a.X + b.X) / 2, (a.Y + b.Y) / 2)
+			o.tracer.Rotation = math.deg(math.atan2(d.Y, d.X))
+		elseif o.tracer then
+			o.tracer.Visible = false
+		end
+	elseif o.tracer then
+		o.tracer:Destroy()
+		o.tracer = nil
+	end
 end
 
-for _, p in ipairs(Players:GetPlayers()) do
-	add_player_button(p)
+track(RunService.RenderStepped:Connect(function()
+	if not S.alive then
+		return
+	end
+	if not ON.esp then
+		for p, o in pairs(esp_objs) do
+			esp_destroy(o)
+			esp_objs[p] = nil
+		end
+		return
+	end
+	local cam = get_cam()
+	if not cam then
+		return
+	end
+	local col = ON.rainbow and Color3.fromHSV((os.clock() * 0.4) % 1, 1, 1) or CFG.esp_color
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= lp then
+			local o = esp_objs[p]
+			if not o then
+				o = {}
+				esp_objs[p] = o
+			end
+			esp_update(p, o, cam, col)
+		end
+	end
+end))
+track(Players.PlayerRemoving:Connect(function(p)
+	if esp_objs[p] then
+		esp_destroy(esp_objs[p])
+		esp_objs[p] = nil
+	end
+end))
+
+-- ===== aimbot (generic camera aim; Rivals tab) =====
+local fov_circle = new("Frame", {
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Size = UDim2.fromOffset(CFG.aim.fov_px * 2, CFG.aim.fov_px * 2),
+	Position = UDim2.fromScale(0.5, 0.5),
+	BackgroundTransparency = 1,
+	Visible = false,
+	Parent = gui,
+}, { corner(CFG.aim.fov_px), stroke(Color3.new(1, 1, 1), 1) })
+
+local function aim_pick(cam)
+	local center = cam.ViewportSize / 2
+	local best, best_d = nil, CFG.aim.fov_px
+	local char = lp.Character
+	for _, p in ipairs(Players:GetPlayers()) do
+		local skip = p == lp
+		if not skip and CFG.aim.team_check and p.Team ~= nil and p.Team == lp.Team then
+			skip = true
+		end
+		local ch = p.Character
+		local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+		local part = ch and ch:FindFirstChild(CFG.aim.part)
+		if not skip and part and hum and hum.Health > 0 then
+			local sp = cam:WorldToViewportPoint(part.Position)
+			if sp.Z > 0 then
+				local d = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+				if d < best_d then
+					local visible = true
+					if CFG.aim.wall_check then
+						local rp = RaycastParams.new()
+						rp.FilterType = Enum.RaycastFilterType.Exclude
+						rp.FilterDescendantsInstances = { char, ch }
+						visible = Workspace:Raycast(cam.CFrame.Position, part.Position - cam.CFrame.Position, rp) == nil
+					end
+					if visible then
+						best, best_d = part, d
+					end
+				end
+			end
+		end
+	end
+	return best
 end
-track(Players.PlayerAdded:Connect(add_player_button))
-track(Players.PlayerRemoving:Connect(remove_player_button))
 
-add_button("Fling selected player", T.accent, fling_run)
-
--- misc
-add_section("Misc")
-
-local unload
-
-add_button("Unload hub", T.danger, function()
-	unload()
+local AIM_BIND = "FlizerAim"
+RunService:BindToRenderStep(AIM_BIND, Enum.RenderPriority.Camera.Value + 1, function()
+	if not S.alive or not ON.aimbot then
+		return
+	end
+	local cam = get_cam()
+	if not cam or not get_parts() then
+		return
+	end
+	local part = aim_pick(cam)
+	if part then
+		local want = CFrame.lookAt(cam.CFrame.Position, part.Position)
+		cam.CFrame = cam.CFrame:Lerp(want, CFG.aim.smooth)
+	end
 end)
 
--- fly vertical pad (visible while fly is on, for touch users)
+-- ===== per-frame physics driver =====
+local last_slow = 0
+local weather_set = nil
+local lbl_disaster = nil
+track(RunService.Heartbeat:Connect(function()
+	if not S.alive then
+		return
+	end
+	local char, hum, root = get_parts()
+	if root then
+		if ON.speed then
+			hum.WalkSpeed = CFG.walk.val
+		end
+		if ON.spin then
+			spin_step(root)
+		end
+		if ON.fly then
+			fly_step(hum, root)
+		elseif ON.float then
+			float_step(root)
+		end
+		if ON.freeze then
+			root.Anchored = true
+			root.AssemblyLinearVelocity = Vector3.zero
+		end
+		if ON.rgb then
+			rgb_step(char)
+		end
+		if ON.bighead then
+			bighead_step(char, hum)
+		end
+		if ON.sparkle then
+			ensure_child(root, "Sparkles", "FlizerSparkles")
+		end
+		if ON.fire then
+			ensure_child(root, "Fire", "FlizerFire")
+		end
+		if ON.nofall then
+			nofall_step(root)
+		end
+	end
+	if os.clock() - last_slow > 1 then
+		last_slow = os.clock()
+		fov_circle.Visible = ON.aimbot == true
+		if cur_game == "nds" and lbl_disaster then
+			lbl_disaster.Text = "Current Disaster: " .. (read_disaster() or "not detected")
+		end
+		if ON.noweather and weather_set then
+			local pg = lp:FindFirstChildOfClass("PlayerGui")
+			if pg then
+				for _, d in ipairs(pg:GetDescendants()) do
+					if weather_set[d.Name] and not d:IsDescendantOf(gui) then
+						if d:IsA("ScreenGui") then
+							d.Enabled = false
+						elseif d:IsA("GuiObject") then
+							d.Visible = false
+						end
+					end
+				end
+			end
+		end
+	end
+end))
+
+track(UserInputService.JumpRequest:Connect(function()
+	if not (ON.infjump and S.alive) or ON.fly then
+		return
+	end
+	local _, hum = get_parts()
+	if hum then
+		hum:ChangeState(Enum.HumanoidStateType.Jumping)
+	end
+end))
+
+-- ===== SETTINGS page =====
+stage(0.3, "Building settings")
+local pg_settings = pages.Settings
+add_section(pg_settings, "Menu color")
+build_picker(pg_settings, pg_settings)
+add_toggle(pg_settings, "gradient", "Menu Gradient", {
+	setting = true,
+	on_change = function(v)
+		UI.gradient = v
+		apply_theme()
+	end,
+})
+
+local function collect_config()
+	local data = { color = { UI.h, UI.s, UI.v }, scale = CFG.scale.val, steppers = {}, toggles = {} }
+	for k, st in pairs(steppers) do
+		data.steppers[k] = st.c.val
+	end
+	for k, m in pairs(Mods) do
+		if not m.gated then
+			data.toggles[k] = ON[k] == true
+		end
+	end
+	return data
+end
+
+local function save_config()
+	if not (writefile and makefolder) then
+		notify("Executor has no file API")
+		return
+	end
+	pcall(function()
+		if isfolder and not isfolder(CFG.config_folder) then
+			makefolder(CFG.config_folder)
+		elseif not isfolder then
+			makefolder(CFG.config_folder)
+		end
+	end)
+	local ok, err = pcall(function()
+		writefile(CFG.config_file, HttpService:JSONEncode(collect_config()))
+	end)
+	notify(ok and "Config saved" or "Save failed")
+	if not ok then
+		warnf("save", err)
+	end
+end
+
+local function load_config()
+	if not (readfile and isfile) then
+		notify("Executor has no file API")
+		return
+	end
+	if not isfile(CFG.config_file) then
+		notify("No saved config")
+		return
+	end
+	local ok, data = pcall(function()
+		return HttpService:JSONDecode(readfile(CFG.config_file))
+	end)
+	if not ok or type(data) ~= "table" then
+		notify("Config unreadable")
+		return
+	end
+	local c = data.color
+	if type(c) == "table" and type(c[1]) == "number" and type(c[2]) == "number" and type(c[3]) == "number" then
+		UI.h = math.clamp(c[1], 0, 0.999)
+		UI.s = math.clamp(c[2], 0, 1)
+		UI.v = math.clamp(c[3], 0, 1)
+		apply_theme()
+		picker_refresh()
+	end
+	if type(data.steppers) == "table" then
+		for k, v in pairs(data.steppers) do
+			local st = steppers[k]
+			if st and type(v) == "number" and v == v then
+				st.c.val = math.clamp(v, st.c.min, st.c.max)
+				st.refresh()
+				if st.on_change then
+					st.on_change(st.c.val)
+				end
+			end
+		end
+	end
+	if type(data.toggles) == "table" then
+		for k, v in pairs(data.toggles) do
+			if Mods[k] and not Mods[k].gated and type(v) == "boolean" then
+				mod_set(k, v)
+			end
+		end
+	end
+	notify("Config loaded")
+end
+
+add_button(pg_settings, "Save Config", T.panel2, save_config, false)
+add_button(pg_settings, "Load Config", T.panel2, load_config, false)
+add_stepper(pg_settings, "menu_scale", "Menu Scale", CFG.scale, function(x)
+	return string.format("%d%%", math.floor(x * 100 + 0.5))
+end, apply_scale)
+
+local unload
+add_button(pg_settings, "Unload Flizer", T.danger, function()
+	unload()
+end, false)
+
+-- ===== MOVEMENT page =====
+stage(0.45, "Building movement")
+local pg_move = pages.Movement
+add_section(pg_move, "Movement")
+add_toggle(pg_move, "fly", "Fly", {
+	on_change = function(v)
+		fly.up, fly.down = false, false
+		if not v then
+			fly_stop()
+		end
+	end,
+})
+add_stepper(pg_move, "fly_speed", "Fly Speed", CFG.fly)
+add_toggle(pg_move, "taptp", "Tap to TP")
+add_section(pg_move, "Teleport to player")
+local tp_sel = add_player_dropdown(pg_move)
+add_button(pg_move, "Teleport", T.accent, function()
+	teleport_to_player(tp_sel.player)
+end, true)
+add_toggle(pg_move, "float", "Float", {
+	on_change = function(v)
+		if not v then
+			destroy_ref(float, "bv")
+		end
+	end,
+})
+add_toggle(pg_move, "freeze", "Freeze", {
+	on_change = function(v)
+		if not v then
+			local _, _, root = get_parts()
+			if root then
+				root.Anchored = false
+			end
+		end
+	end,
+})
+add_section(pg_move, "Speed / jump")
+add_toggle(pg_move, "speed", "Speed", {
+	on_change = function(v)
+		if v then
+			local _, hum = get_parts()
+			if hum and not speed_orig then
+				speed_orig = hum.WalkSpeed
+			end
+		else
+			speed_restore()
+			speed_orig = nil
+		end
+	end,
+})
+add_stepper(pg_move, "walk_speed", "Walk Speed", CFG.walk)
+add_toggle(pg_move, "infjump", "Infinite Jump")
+add_section(pg_move, "Fling")
+add_toggle(pg_move, "walkfling", "Walkfling", {
+	on_change = function(v)
+		wf.run = v
+		if v then
+			walkfling_start()
+		end
+	end,
+})
+local fling_sel = add_player_dropdown(pg_move)
+add_button(pg_move, "Fling selected player", T.accent, function()
+	fling_run(fling_sel.player)
+end, true)
+
+-- ===== FUN page =====
+stage(0.58, "Building fun")
+local pg_fun = pages.Fun
+add_section(pg_fun, "Fun (local player only)")
+add_toggle(pg_fun, "rgb", "RGB Player", {
+	on_change = function(v)
+		if not v then
+			rgb_restore()
+		end
+	end,
+})
+add_toggle(pg_fun, "bighead", "BigHead Player", {
+	on_change = function(v)
+		if not v then
+			bighead_restore()
+		end
+	end,
+})
+add_toggle(pg_fun, "spin", "Spin", {
+	on_change = function(v)
+		if not v then
+			destroy_ref(spin, "bav")
+		end
+	end,
+})
+add_stepper(pg_fun, "spin_speed", "Spin Speed", CFG.spin)
+add_toggle(pg_fun, "dance", "Dance", {
+	on_change = function(v)
+		if v then
+			if not dance_start() then
+				notify("Dance unavailable (no Animate/PlayEmote)")
+				mod_set("dance", false)
+			end
+		else
+			dance_stop()
+		end
+	end,
+})
+add_toggle(pg_fun, "sparkle", "Sparkle Player", {
+	on_change = function(v)
+		if not v then
+			remove_child("FlizerSparkles")
+		end
+	end,
+})
+add_toggle(pg_fun, "fire", "Fire Player", {
+	on_change = function(v)
+		if not v then
+			remove_child("FlizerFire")
+		end
+	end,
+})
+
+-- ===== VISUAL page (ESP is the master switch for the rest) =====
+local pg_vis = pages.Visual
+add_section(pg_vis, "Visual")
+add_toggle(pg_vis, "esp", "ESP (master)")
+add_toggle(pg_vis, "tracers", "Tracers")
+add_toggle(pg_vis, "chams", "Chams")
+add_toggle(pg_vis, "box", "Box ESP")
+add_toggle(pg_vis, "nameesp", "Name ESP")
+add_toggle(pg_vis, "rainbow", "Rainbow Color ESP")
+
+-- ===== GAME page =====
+stage(0.7, "Building game mods")
+local pg_game = pages.Game
+add_section(pg_game, "Game mods")
+local game_msg = add_text(pg_game, "No supported game detected. See Info tab for the supported list.", T.dim)
+local grp_rivals = make_group(pg_game)
+grp_rivals.Visible = false
+local grp_nds = make_group(pg_game)
+grp_nds.Visible = false
+
+add_section(grp_rivals, "Rivals")
+add_toggle(grp_rivals, "silentaim", "Silent Aim", {
+	game = "rivals",
+	gated = "Silent Aim: Rivals hit/raycast hook point unknown (see recipe)",
+})
+add_toggle(grp_rivals, "aimbot", "Aimbot", {
+	game = "rivals",
+	on_change = function(v)
+		fov_circle.Visible = v
+	end,
+})
+add_toggle(grp_rivals, "skinchanger", "Skin Changer", {
+	game = "rivals",
+	gated = "Skin Changer: Rivals inventory module path unknown (see recipe)",
+})
+add_toggle(grp_rivals, "unlockskins", "Unlock All Skins", {
+	game = "rivals",
+	gated = "Unlock All Skins: Rivals inventory module path unknown (see recipe)",
+})
+add_toggle(grp_rivals, "esp", "ESP", { game = "rivals" })
+
+add_section(grp_nds, "Natural Disaster Survival")
+add_toggle(grp_nds, "nofall", "No Fall Damage", { game = "nds" })
+lbl_disaster = add_text(grp_nds, "Current Disaster: not detected", T.text)
+local weather_names = CFG.nds.weather_ui_names
+if type(weather_names) == "table" and #weather_names > 0 then
+	weather_set = {}
+	for _, n in ipairs(weather_names) do
+		weather_set[n] = true
+	end
+	add_toggle(grp_nds, "noweather", "No Weather UI", { game = "nds" })
+else
+	add_toggle(grp_nds, "noweather", "No Weather UI", {
+		game = "nds",
+		gated = "No Weather UI: set CFG.nds.weather_ui_names (GUI names unknown)",
+	})
+end
+
+-- ===== INFO page =====
+stage(0.82, "Building info")
+local pg_info = pages.Info
+local function get_executor()
+	if identifyexecutor then
+		local ok, n, v = pcall(identifyexecutor)
+		if ok and n then
+			return tostring(n) .. (v and (" " .. tostring(v)) or "")
+		end
+	end
+	return "Unknown"
+end
+add_section(pg_info, "Info")
+add_text(pg_info, "Current Executor: " .. get_executor())
+add_text(pg_info, "Roblox Username: " .. lp.Name .. " (" .. lp.DisplayName .. ")")
+local avatar = new("ImageLabel", {
+	Size = UDim2.fromOffset(96, 96),
+	BackgroundColor3 = T.panel,
+	LayoutOrder = next_order(pg_info),
+	Image = "",
+	Parent = pg_info,
+}, { corner(10) })
+local lbl_enabled = add_text(pg_info, "Mods Enabled: 0")
+local lbl_total = add_text(pg_info, "Mods in Menu: 0")
+local lbl_game = add_text(pg_info, "Detected game: none", T.dim)
+do
+	local names = {}
+	for _, g in ipairs(CFG.games) do
+		names[#names + 1] = g.label
+	end
+	add_text(pg_info, "Supported games: " .. table.concat(names, ", "), T.dim)
+end
+
+update_counts = function()
+	local en, tot, locked = 0, 0, 0
+	for k, m in pairs(Mods) do
+		if not m.setting and (m.game == nil or m.game == cur_game) then
+			if m.gated then
+				locked = locked + 1
+			else
+				tot = tot + 1
+				if ON[k] then
+					en = en + 1
+				end
+			end
+		end
+	end
+	lbl_enabled.Text = "Mods Enabled: " .. en
+	lbl_total.Text = "Mods in Menu: " .. tot .. (locked > 0 and (" (+" .. locked .. " locked)") or "")
+end
+
+-- ===== CREDITS page =====
+local pg_cred = pages.Credits
+add_section(pg_cred, "Credits")
+for _, name in ipairs(CFG.credits) do
+	local card = new("Frame", {
+		Size = UDim2.new(1, -6, 0, 38),
+		BackgroundColor3 = T.panel,
+		LayoutOrder = next_order(pg_cred),
+		Parent = pg_cred,
+	}, { corner(8) })
+	local bar_c = new("Frame", {
+		Size = UDim2.new(0, 3, 0.6, 0),
+		Position = UDim2.new(0, 8, 0.2, 0),
+		BorderSizePixel = 0,
+		Parent = card,
+	}, { corner(2) })
+	bind_accent(bar_c, "BackgroundColor3")
+	new("TextLabel", {
+		Size = UDim2.new(1, -30, 1, 0),
+		Position = UDim2.fromOffset(22, 0),
+		BackgroundTransparency = 1,
+		Text = name,
+		TextColor3 = T.text,
+		Font = Enum.Font.GothamBold,
+		TextSize = 15,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Parent = card,
+	})
+end
+
+-- ===== overlays: fly pad, toast, floating button =====
 local pad = new("Frame", {
 	Size = UDim2.fromOffset(58, 124),
 	Position = UDim2.new(1, -80, 0.5, -62),
@@ -730,29 +2164,30 @@ local function pad_button(text, y, key)
 end
 pad_button("^", 0, "up")
 pad_button("v", 66, "down")
-
 track(RunService.Heartbeat:Connect(function()
-	if pad.Visible ~= fly.on then
-		pad.Visible = fly.on
-		if not fly.on then
+	local want = ON.fly == true
+	if pad.Visible ~= want then
+		pad.Visible = want
+		if not want then
 			fly.up, fly.down = false, false
 		end
 	end
 end))
 
 toast = new("TextLabel", {
-	Size = UDim2.fromOffset(220, 30),
-	Position = UDim2.new(0.5, -110, 1, -90),
+	AnchorPoint = Vector2.new(0.5, 1),
+	Size = UDim2.fromOffset(280, 30),
+	Position = UDim2.new(0.5, 0, 1, -30),
 	BackgroundColor3 = T.panel,
 	Text = "",
 	TextColor3 = T.text,
 	Font = Enum.Font.GothamMedium,
 	TextSize = 13,
 	Visible = false,
+	ZIndex = 50,
 	Parent = gui,
 }, { corner(8), stroke(T.accent, 1) })
 
--- floating button: tap = open/close window, drag = move
 local fab = new("TextButton", {
 	Size = UDim2.fromOffset(50, 50),
 	Position = UDim2.fromOffset(20, 16),
@@ -762,27 +2197,22 @@ local fab = new("TextButton", {
 	Font = Enum.Font.GothamBlack,
 	TextSize = 22,
 	AutoButtonColor = false,
+	Visible = false,
 	ZIndex = 10,
 	Parent = gui,
 }, { corner(25), stroke(Color3.new(1, 1, 1), 1.5) })
-
-local minimized = false
-local function set_minimized(v)
-	minimized = v
-	body.Visible = not v
-	window.Size = v and UDim2.fromOffset(WIN_W, BAR_H) or UDim2.fromOffset(WIN_W, WIN_H)
-end
+bind_grad(fab, "BackgroundColor3", nil)
+bind_accent(load_fill, "BackgroundColor3")
 
 make_draggable(fab, fab, function()
-	window.Visible = not window.Visible
+	show_window(not window_open)
 end)
 make_draggable(bar, window, nil)
-
 btn_min.Activated:Connect(function()
 	set_minimized(not minimized)
 end)
 btn_close.Activated:Connect(function()
-	window.Visible = false
+	show_window(false)
 end)
 
 track(UserInputService.InputBegan:Connect(function(i, gp)
@@ -790,7 +2220,7 @@ track(UserInputService.InputBegan:Connect(function(i, gp)
 		return
 	end
 	if i.KeyCode == CFG.toggle_key then
-		window.Visible = not window.Visible
+		show_window(not window_open)
 	elseif i.KeyCode == CFG.fly_up_key then
 		fly.up = true
 	elseif i.KeyCode == CFG.fly_down_key then
@@ -808,24 +2238,130 @@ track(UserInputService.InputEnded:Connect(function(i)
 	end
 end))
 
+-- ===== game detection / avatar =====
+local function set_game(key)
+	cur_game = key
+	grp_rivals.Visible = key == "rivals"
+	grp_nds.Visible = key == "nds"
+	game_msg.Visible = key == nil
+	local label = "none"
+	for _, g in ipairs(CFG.games) do
+		if g.key == key then
+			label = g.label
+		end
+	end
+	lbl_game.Text = "Detected game: " .. label
+	update_counts()
+end
+
+local function detect_game()
+	local name = ""
+	local ok, info = pcall(function()
+		return MarketplaceService:GetProductInfo(game.PlaceId)
+	end)
+	if ok and type(info) == "table" and type(info.Name) == "string" then
+		name = string.lower(info.Name)
+	end
+	for _, g in ipairs(CFG.games) do
+		if (g.place_id ~= nil and g.place_id == game.PlaceId) or (g.match and name:find(g.match, 1, true)) then
+			return g.key
+		end
+	end
+	return nil
+end
+
+apply_theme()
+apply_scale()
+update_counts()
+select_tab("Settings")
+
+stage(0.9, "Detecting game")
+do
+	local done, late, found = false, false, nil
+	task.spawn(function()
+		found = detect_game()
+		done = true
+		if late and S.alive then
+			set_game(found)
+		end
+	end)
+	local t0 = os.clock()
+	while not done and os.clock() - t0 < 3 do
+		task.wait(0.05)
+	end
+	if done then
+		set_game(found)
+	else
+		late = true
+	end
+end
+
+stage(0.96, "Loading avatar")
+do
+	local done = false
+	task.spawn(function()
+		local ok, img = pcall(function()
+			return Players:GetUserThumbnailAsync(lp.UserId, Enum.ThumbnailType.AvatarBust, Enum.ThumbnailSize.Size180x180)
+		end)
+		if ok and S.alive then
+			avatar.Image = img
+		end
+		done = true
+	end)
+	local t0 = os.clock()
+	while not done and os.clock() - t0 < 2 do
+		task.wait(0.05)
+	end
+end
+
+stage(1, "Ready")
+tween(loading, 0.4, { GroupTransparency = 1 })
+task.delay(0.45, function()
+	load_conn:Disconnect()
+	loading:Destroy()
+end)
+fab.Visible = true
+show_window(true)
+
 -- ===== unload =====
 unload = function()
 	if not S.alive then
 		return
 	end
 	S.alive = false
-	wf.on, fly.on, spin.on, jump.on = false, false, false, false
+	wf.run = false
+	pcall(function()
+		RunService:UnbindFromRenderStep(AIM_BIND)
+	end)
+	for _, o in pairs(esp_objs) do
+		esp_destroy(o)
+	end
 	fly_stop()
-	spin_stop()
-	if speed.on then
+	destroy_ref(float, "bv")
+	destroy_ref(spin, "bav")
+	rgb_restore()
+	bighead_restore()
+	remove_child("FlizerSparkles")
+	remove_child("FlizerFire")
+	if ON.dance then
+		dance_stop()
+	end
+	if ON.speed then
 		speed_restore()
 	end
-	speed.on = false
+	local _, _, root = get_parts()
+	if root and ON.freeze then
+		root.Anchored = false
+	end
 	for _, c in ipairs(conns) do
 		pcall(function()
 			c:Disconnect()
 		end)
 	end
+	pcall(function()
+		load_conn:Disconnect()
+	end)
+	esp_folder:Destroy()
 	gui:Destroy()
 	if env.Flizer and env.Flizer.unload == unload then
 		env.Flizer = nil
