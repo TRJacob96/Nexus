@@ -1,4 +1,4 @@
--- Luau | Flizer v2.2 launcher | Roblox client | Delta executor (Android / iOS / PC)
+-- Luau | Flizer v2.3 launcher | Roblox client | Delta executor (Android / iOS / PC)
 -- Embeds the full script so Settings > Auto Execute can save a copy of itself. Run this file.
 local env = (getgenv and getgenv()) or _G
 local SRC = [==[
@@ -49,7 +49,14 @@ local CFG = {
 
 	-- game detection: matched against the place's product name (lowercase, plain find). place_id = nil -> unset.
 	games = {
-		{ key = "rivals", label = "Rivals", match = "rivals", place_id = nil },
+		{
+			key = "rivals",
+			label = "Rivals",
+			match = "rivals",
+			place_id = 17625359962, -- lobby place, from the '# game:' header of scan_rivals.txt
+			-- instances that exist in every Rivals place (lobby, duels, subrooms); from scan_rivals.txt / dump_rivals.txt
+			fingerprint = { "Modules.CosmeticLibrary", "Remotes.Data.EquipCosmetic" },
+		},
 		{ key = "nds", label = "Natural Disaster Survival", match = "natural disaster survival", place_id = nil },
 	},
 
@@ -76,6 +83,14 @@ local CFG = {
 	-- Rivals paths taken from the user's scan_rivals.txt (place 17625359962). Roots: RS = ReplicatedStorage, PS = lp.PlayerScripts
 	rivals = {
 		data_remotes = "Remotes.Data", -- under ReplicatedStorage
+		cosmetic_lib = "Modules.CosmeticLibrary", -- under ReplicatedStorage; function names below are from dump_rivals.txt
+		owns_funcs = {
+			"OwnsCosmetic",
+			"OwnsCosmeticForSomething",
+			"OwnsCosmeticForWeapon",
+			"OwnsCosmeticNormally",
+			"OwnsCosmeticUniversally",
+		},
 		dump_targets = {
 			{ root = "RS", path = "Modules.CosmeticLibrary" },
 			{ root = "PS", path = "Modules.UserInterface.Equipment.EquipmentState" },
@@ -2018,7 +2033,7 @@ local function resolve_path(root, path)
 	return cur
 end
 
-local function dump_table(t, depth, lines, ind, seen)
+local function dump_table(t, depth, lines, ind, seen, budget)
 	local keys = {}
 	for k in pairs(t) do
 		keys[#keys + 1] = k
@@ -2027,21 +2042,31 @@ local function dump_table(t, depth, lines, ind, seen)
 		return tostring(x) < tostring(y)
 	end)
 	for i, k in ipairs(keys) do
-		if #lines > 1500 then
+		if budget.n > 900 then
 			return
 		end
 		if i > 80 then
 			lines[#lines + 1] = ind .. "... (" .. (#keys - 80) .. " more keys)"
 			return
 		end
+		budget.n = budget.n + 1
 		local v = t[k]
 		local tv = typeof(v)
 		if tv == "table" and not seen[v] and depth < 3 then
 			seen[v] = true
 			lines[#lines + 1] = ind .. tostring(k) .. ": table"
-			dump_table(v, depth + 1, lines, ind .. "  ", seen)
+			dump_table(v, depth + 1, lines, ind .. "  ", seen, budget)
 		elseif tv == "string" or tv == "number" or tv == "boolean" then
 			lines[#lines + 1] = ind .. tostring(k) .. ": " .. tv .. " = " .. string.sub(tostring(v), 1, 80)
+		elseif tv == "function" then
+			local info = ""
+			if debug and debug.info then
+				local ok, n, va = pcall(debug.info, v, "a")
+				if ok and n ~= nil then
+					info = " (params=" .. tostring(n) .. (va and ", vararg" or "") .. ")"
+				end
+			end
+			lines[#lines + 1] = ind .. tostring(k) .. ": function" .. info
 		else
 			lines[#lines + 1] = ind .. tostring(k) .. ": " .. tv
 		end
@@ -2077,7 +2102,7 @@ local function run_dump()
 			if not ok then
 				lines[#lines + 1] = "  require failed: " .. tostring(res)
 			elseif type(res) == "table" then
-				dump_table(res, 0, lines, "  ", { [res] = true })
+				dump_table(res, 0, lines, "  ", { [res] = true }, { n = 0 })
 			else
 				lines[#lines + 1] = "  returns " .. typeof(res)
 			end
@@ -2086,6 +2111,65 @@ local function run_dump()
 	end
 	local text = table.concat(lines, "\n")
 	notify("Dump " .. (write_report("Flizer/dump_rivals.txt", text) and "-> Flizer/dump_rivals.txt" or "(console only)"))
+end
+
+-- Unlock All Skins (client-side): replaces the library's Owns* checks so the game's own UI treats every cosmetic as owned.
+-- Effect on equipping is decided by the server; callers that cached the function before this ran are not affected.
+local unlock = { lib = nil, orig = {}, hooked = {} }
+local function unlock_apply(v)
+	if v then
+		local inst = resolve_path(ReplicatedStorage, CFG.rivals.cosmetic_lib)
+		if not inst or not inst:IsA("ModuleScript") then
+			return false, "CosmeticLibrary not found"
+		end
+		local ok, lib = pcall(require, inst)
+		if not ok or type(lib) ~= "table" then
+			return false, "require failed"
+		end
+		if setreadonly then
+			pcall(setreadonly, lib, false)
+		end
+		local n = 0
+		local always_true = function()
+			return true
+		end
+		for _, name in ipairs(CFG.rivals.owns_funcs) do
+			local f = lib[name]
+			if type(f) == "function" and unlock.orig[name] == nil and unlock.hooked[name] == nil then
+				local replaced = pcall(function()
+					lib[name] = always_true
+				end) and lib[name] == always_true
+				if replaced then
+					unlock.orig[name] = f
+					n = n + 1
+				elseif hookfunction then
+					local ok2, oldf = pcall(hookfunction, f, always_true)
+					if ok2 and oldf then
+						unlock.hooked[name] = { f = f, old = oldf }
+						n = n + 1
+					end
+				end
+			end
+		end
+		unlock.lib = lib
+		if n == 0 then
+			return false, "no Owns* function could be replaced"
+		end
+		return true
+	end
+	for name, f in pairs(unlock.orig) do
+		pcall(function()
+			unlock.lib[name] = f
+		end)
+	end
+	unlock.orig = {}
+	for name, h in pairs(unlock.hooked) do
+		if hookfunction then
+			pcall(hookfunction, h.f, h.old)
+		end
+		unlock.hooked[name] = nil
+	end
+	return true
 end
 
 local spy = { hooked = false, lines = {} }
@@ -2645,11 +2729,19 @@ lbl_aimdbg.TextSize = 12
 lbl_aimdbg.Size = UDim2.new(1, -6, 0, 34)
 add_toggle(grp_rivals, "skinchanger", "Skin Changer", {
 	game = "rivals",
-	gated = "Skin Changer: needs Deep dump + Log Data Remotes output (see buttons below)",
+	gated = "Skin Changer: needs the EquipCosmetic call log + EquipmentState dump",
 })
-add_toggle(grp_rivals, "unlockskins", "Unlock All Skins", {
+add_toggle(grp_rivals, "unlockskins", "Unlock All Skins (client-side)", {
 	game = "rivals",
-	gated = "Unlock All Skins: needs Deep dump + Log Data Remotes output (see buttons below)",
+	on_change = function(v)
+		local ok, why = unlock_apply(v)
+		if v and not ok then
+			notify("Unlock: " .. tostring(why))
+			mod_set("unlockskins", false)
+		elseif v then
+			notify("Owns* checks replaced - open the Equipment page")
+		end
+	end,
 })
 add_toggle(grp_rivals, "esp", "ESP", { game = "rivals" })
 add_section(grp_rivals, "Research (read-only)")
@@ -2917,7 +3009,7 @@ track(UserInputService.InputEnded:Connect(function(i)
 end))
 
 -- ===== game detection / avatar =====
-local function set_game(key)
+local function set_game(key, how)
 	cur_game = key
 	grp_rivals.Visible = key == "rivals"
 	grp_nds.Visible = key == "nds"
@@ -2928,21 +3020,84 @@ local function set_game(key)
 			label = g.label
 		end
 	end
-	lbl_game.Text = "Detected game: " .. label
+	lbl_game.Text = "Detected game: " .. label .. (how and (" (" .. how .. ")") or "")
 	update_counts()
 end
 
+-- Detection survives duels / subplaces: exact place id, then instances every place of the game shares,
+-- then the universe id remembered from an earlier detection (game.GameId is shared by all places of an experience), then the place name.
+local GAMES_FILE = CFG.config_folder .. "/games.json"
+local function games_cache_load()
+	if not (readfile and isfile) then
+		return {}
+	end
+	local ok, d = pcall(function()
+		if isfile(GAMES_FILE) then
+			return HttpService:JSONDecode(readfile(GAMES_FILE))
+		end
+		return nil
+	end)
+	return (ok and type(d) == "table") and d or {}
+end
+
+local function games_cache_save(c)
+	if not writefile then
+		return
+	end
+	pcall(function()
+		if makefolder and not (isfolder and isfolder(CFG.config_folder)) then
+			makefolder(CFG.config_folder)
+		end
+		writefile(GAMES_FILE, HttpService:JSONEncode(c))
+	end)
+end
+
 local function detect_game()
-	local name = ""
+	local uid = tostring(game.GameId)
+	local cache = games_cache_load()
+	local function found(key, how)
+		if uid ~= "0" and cache[uid] ~= key then
+			cache[uid] = key
+			games_cache_save(cache)
+		end
+		return key, how
+	end
+	for _, g in ipairs(CFG.games) do
+		if g.place_id ~= nil and g.place_id == game.PlaceId then
+			return found(g.key, "place id")
+		end
+	end
+	for _, g in ipairs(CFG.games) do
+		if g.fingerprint then
+			local all = true
+			for _, path in ipairs(g.fingerprint) do
+				if not resolve_path(ReplicatedStorage, path) then
+					all = false
+					break
+				end
+			end
+			if all then
+				return found(g.key, "fingerprint")
+			end
+		end
+	end
+	local ck = cache[uid]
+	if ck then
+		for _, g in ipairs(CFG.games) do
+			if g.key == ck then
+				return ck, "universe cache"
+			end
+		end
+	end
 	local ok, info = pcall(function()
 		return MarketplaceService:GetProductInfo(game.PlaceId)
 	end)
 	if ok and type(info) == "table" and type(info.Name) == "string" then
-		name = string.lower(info.Name)
-	end
-	for _, g in ipairs(CFG.games) do
-		if (g.place_id ~= nil and g.place_id == game.PlaceId) or (g.match and name:find(g.match, 1, true)) then
-			return g.key
+		local name = string.lower(info.Name)
+		for _, g in ipairs(CFG.games) do
+			if g.match and name:find(g.match, 1, true) then
+				return found(g.key, "place name")
+			end
 		end
 	end
 	return nil
@@ -2955,12 +3110,12 @@ select_tab("Settings")
 
 stage(0.9, "Detecting game")
 do
-	local done, late, found = false, false, nil
+	local done, late, key, how = false, false, nil, nil
 	task.spawn(function()
-		found = detect_game()
+		key, how = detect_game()
 		done = true
 		if late and S.alive then
-			set_game(found)
+			set_game(key, how)
 		end
 	end)
 	local t0 = os.clock()
@@ -2968,10 +3123,24 @@ do
 		task.wait(0.05)
 	end
 	if done then
-		set_game(found)
+		set_game(key, how)
 	else
 		late = true
 	end
+	-- instances can replicate late and name lookups can fail: keep retrying for ~60 s while nothing was detected
+	task.spawn(function()
+		for _ = 1, 20 do
+			task.wait(3)
+			if not S.alive or cur_game then
+				return
+			end
+			local k, h = detect_game()
+			if k then
+				set_game(k, h)
+				return
+			end
+		end
+	end)
 end
 
 stage(0.96, "Loading avatar")
@@ -3023,6 +3192,7 @@ unload = function()
 	destroy_ref(spin, "bav")
 	rgb_restore()
 	bighead_restore()
+	pcall(unlock_apply, false)
 	remove_child("FlizerSparkles")
 	remove_child("FlizerFire")
 	if ON.dance then
